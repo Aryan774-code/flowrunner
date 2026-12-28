@@ -1,0 +1,51 @@
+# Demonstrates retries with backoff, timeouts, failure isolation and resume.
+#
+# A plain run succeeds, but only because 'load_rates' is retried:
+#
+#   flowrunner run examples/retry_and_resume.yml
+#
+# To see a failure and a resume, simulate an outage in the 'deliver' step:
+#
+#   flowrunner run examples/retry_and_resume.yml --param simulate_outage=true
+#   flowrunner status <run-id>
+#   flowrunner resume <run-id> --param simulate_outage=false
+#
+# The resume only re-runs 'deliver' and 'summary'; everything that already
+# succeeded keeps its stored output.
+
+name: retry_and_resume
+description: Retries, a timeout, an isolated failure and a resume.
+
+params:
+  simulate_outage: false
+  output_dir: output/resilience
+
+tasks:
+  load_rates:
+    description: Simulated flaky source - fails on attempts 1 and 2, succeeds on 3.
+    python: resilience_steps:load_rates
+    retries: 3
+    retry_delay: 0.2      # wait 0.2s, then 0.4s, then 0.8s
+    retry_backoff: 2
+    timeout: 10
+
+  convert_prices:
+    needs: load_rates
+    python: resilience_steps:convert_prices
+
+  deliver:
+    description: Fails while params.simulate_outage is true.
+    needs: convert_prices
+    python: resilience_steps:deliver
+
+  # Independent of the chain above: it still runs (and succeeds) when
+  # 'deliver' fails, so a resume has less left to do.
+  audit:
+    python: resilience_steps:audit
+    args:
+      seconds: 0.3
+    timeout: 5
+
+  summary:
+    needs: [deliver, audit]
+    python: resilience_steps:summary
