@@ -5,7 +5,7 @@ YAML as a graph of tasks; flowrunner validates the graph, runs independent tasks
 in parallel, retries and times out failing steps, records every state change in
 SQLite, and can resume a failed run from the tasks that did not succeed.
 
-It is a small, readable codebase (about 2,900 lines including docstrings, one runtime dependency)
+It is a small, readable codebase with one runtime dependency,
 meant for local automation, scheduled scripts and for learning how a DAG
 scheduler works. It is not a replacement for Airflow, Prefect or Dagster.
 
@@ -39,7 +39,12 @@ flowrunner sits in between. One YAML file, one command, one SQLite file:
 - Python steps return JSON values that downstream steps and `when` conditions
   can read.
 - A safe `when` evaluator built on `ast` (no `eval`).
-- A foreground scheduler: fixed interval or five-field cron expressions.
+- A foreground scheduler: fixed interval or five-field cron expressions, with
+  month and weekday names and shortcuts such as `@hourly`.
+- A graceful stop: a task that is timed out or cancelled gets SIGTERM and a
+  grace period before it is killed, and background processes a step leaves
+  behind are stopped with it (POSIX; see [Stopping tasks](#stopping-tasks)).
+- `flowrunner prune` to delete old runs and their logs.
 - Written for Windows, macOS and Linux. See [Limitations](#limitations) for
   what has been tested where.
 
@@ -62,7 +67,10 @@ pip install -e ".[dev]"
 ```
 
 The only runtime dependency is [PyYAML](https://pypi.org/project/PyYAML/).
-`[dev]` adds pytest.
+`[dev]` adds the tools the project is checked with: pytest, pytest-cov, ruff,
+mypy, build and twine.
+
+`python -m flowrunner` does the same as the `flowrunner` command.
 
 ## Quick start
 
@@ -252,8 +260,17 @@ Scheduler stopped after 2 run(s), 0 failed.
 `--cron "*/15 9-17 * * 1-5"` uses a cron expression instead. A workflow can also
 carry its own `schedule:` block, in which case no option is needed.
 
+Cron expressions have five fields (minute, hour, day of month, month, weekday)
+with `*`, lists, ranges and steps. Months and weekdays may be written as
+three-letter names in any case: `0 9 * * MON-FRI`, `0 0 1 JAN,JUL *`. The
+shortcuts `@hourly`, `@daily` (or `@midnight`), `@weekly`, `@monthly` and
+`@yearly` (or `@annually`) stand for the usual expressions. A step that is
+larger than its field, such as `*/61` in the minute field, is rejected.
+
 The workflow file is read again before every run. If it is invalid at that
-moment, the error is printed, the run counts as failed and the scheduler goes on.
+moment, or the run cannot be started or ends in an unexpected error (a full
+disk, a locked database), the error is printed, the run counts as failed and
+the scheduler goes on with the next one.
 
 Cron times are local. On the day the clocks go forward, a time that does not
 exist runs shifted by the change (02:30 becomes 03:30). When they go back, an
@@ -272,7 +289,7 @@ params:                       # defaults, overridden with --param KEY=VALUE
   rows: 200
 max_parallel: 3               # default 4; --max-parallel overrides
 schedule:                     # optional, used by `flowrunner schedule`
-  every: 15m                  # or  cron: "0 6 * * 1-5"
+  every: 15m                  # or  cron: "0 6 * * MON-FRI", or cron: "@daily"
 
 tasks:
   extract:
@@ -282,7 +299,9 @@ tasks:
     retry_delay: 1                    # seconds before the first retry (default 1)
     retry_backoff: 2                  # multiplier per retry (default 2)
     retry_max_delay: 60               # cap for the delay (default 60)
-    timeout: 120                      # seconds per attempt; the process tree is killed
+    retry_jitter: 0.2                 # spread each delay by up to 20% either way (default 0)
+    timeout: 120                      # seconds per attempt; then the process tree is stopped
+    grace_period: 10                  # seconds between SIGTERM and SIGKILL (default 5)
 
   compress:
     needs: extract                    # a task id or a list of ids
@@ -301,7 +320,12 @@ tasks:
     shell: rm -rf build/tmp
 ```
 
-Unknown and duplicate keys are errors, so typos do not pass silently.
+Unknown and duplicate keys are errors, so typos do not pass silently. Numbers
+must be finite: `timeout: .inf` is rejected.
+
+`retry_jitter` is a share between 0 and 1. With `retry_delay: 10` and
+`retry_jitter: 0.2` the first retry waits between 8 and 12 seconds, chosen at
+random; the result never exceeds `retry_max_delay`.
 
 ### Python steps
 
@@ -319,16 +343,56 @@ def clean_orders(context: dict) -> dict:
 ```
 
 The return value must be JSON-serialisable; it becomes the task's `output`.
-Modules are imported relative to the workflow file's directory (it is added to
-`sys.path`), and anything installed in the environment is importable as usual.
+Modules are imported relative to the workflow file's directory, and anything
+installed in the environment is importable as usual.
 
-Each step runs in its own child process (`python -m flowrunner.pyrunner`), with
-the workflow file's directory as working directory. That is what makes timeouts
-enforceable and keeps a crashing step from taking the scheduler down.
+The workflow's directory is searched after the standard library and before
+installed packages. A file beside the workflow that happens to be called
+`json.py` or `csv.py` therefore cannot break a step, and for the same reason
+a step module cannot have the name of a standard-library module. The task's
+working directory (`cwd`) is not searched.
+
+Each step runs in its own child process (the interpreter running
+`flowrunner/pyrunner.py`), with the workflow file's directory as working
+directory. That is what makes timeouts enforceable and keeps a crashing step
+from taking the scheduler down.
 
 Every task also gets `FLOWRUNNER_RUN_ID`, `FLOWRUNNER_WORKFLOW`,
 `FLOWRUNNER_TASK`, `FLOWRUNNER_ATTEMPT` and one `FLOWRUNNER_PARAM_<NAME>`
 variable per parameter, which is how shell steps read parameters.
+
+### Parameters
+
+Parameter names consist of letters, digits and `_` and do not start with a
+digit, because each one becomes an environment variable. Two names that differ
+only in case (`date`, `Date`) would become the same variable and are rejected.
+Both rules are checked by `validate` and for `--param`.
+
+In the environment a string is exported as it is and everything else as JSON:
+
+| Parameter | `FLOWRUNNER_PARAM_...` |
+| --- | --- |
+| `region: north` | `north` |
+| `rows: 200` | `200` |
+| `archive: true` | `true` |
+| `since: null` | `null` |
+| `tags: [a, b]` | `["a", "b"]` |
+
+### Stopping tasks
+
+A task is stopped when its `timeout` passes or the run is interrupted (Ctrl+C,
+SIGTERM, SIGHUP). On Linux and macOS every attempt runs in a process group of
+its own. The whole group gets SIGTERM, then `grace_period` seconds (default 5)
+to finish, then SIGKILL. A step can catch SIGTERM to clean up; `grace_period:
+0` kills at once.
+
+The group is also stopped after an attempt that ended by itself, so a
+background process a step leaves behind (`server &`) does not outlive it. A
+process that is meant to stay has to leave the group, for example with
+`setsid`.
+
+On Windows there is no grace period: the process tree is killed at once with
+`taskkill`, and nothing is done after an attempt that ended by itself.
 
 ### Conditions
 
@@ -346,6 +410,10 @@ Supported: `and`, `or`, `not`, comparisons (`== != < <= > >=`, `in`, `not in`,
 of a missing key gives `null`. A condition may only refer to tasks that are
 upstream of it, which `validate` checks. A computed id (`tasks[params.x]`)
 cannot be checked in advance and gives `null` if that task is not upstream.
+
+A task id or key with a hyphen has to be quoted, because `tasks.my-task` would
+read as a subtraction: write `tasks["my-task"].status == 'success'`.
+`validate` says so when it meets the dotted form.
 
 ### Task states
 
@@ -384,6 +452,9 @@ blocks the tasks that depend on it; unrelated branches continue.
   in the workflow, list its final tasks.
 - **Resume** decides these tasks again whenever one of their dependencies is
   decided again, even if they had succeeded, and repeats what depends on them.
+  The same holds below a task that was skipped: if it runs this time (its
+  `when` is true now), the tasks that follow it run again, even those that had
+  succeeded. If it is skipped again, they are kept.
 - **Ctrl+C** stops the run without starting clean-up tasks; they run when the
   run is resumed.
 
@@ -394,12 +465,24 @@ blocks the tasks that depend on it; unrelated branches continue.
 | `flowrunner validate FILE` | check a workflow, print the execution plan | 0 valid, 2 invalid |
 | `flowrunner run FILE [-p K=V] [--max-parallel N] [-q]` | run once | 0 success, 1 failed |
 | `flowrunner status [RUN_ID] [--json] [-n N]` | list runs or show one run | 0 |
+| `flowrunner prune (--keep N \| --older-than AGE) [--dry-run]` | delete old runs and their logs | 0 |
 | `flowrunner logs RUN_ID [TASK] [--attempt N]` | print the output of every task, or of one | 0 |
 | `flowrunner resume RUN_ID [-p K=V]` | continue a failed run | 0 success, 1 failed, 2 if it is still being executed |
 | `flowrunner schedule FILE [--every 5m \| --cron EXPR] [--max-runs N]` | run repeatedly in the foreground | 0 if every run succeeded |
 
 Usage errors, unknown runs and unknown tasks exit with 2, an interrupted command
-(Ctrl+C, SIGTERM or SIGHUP) with 130.
+(Ctrl+C, SIGTERM or SIGHUP) with 130. Counts must be at least 1: `--max-runs 0`,
+`--max-parallel 0` and `status -n -1` are usage errors.
+
+`status` shows a run as `interrupted` when the database still says `running`
+but no process holds the run's lock, which is what a runner leaves behind when
+it is killed outright or the machine goes down. Nothing is changed in the
+database; `flowrunner resume` continues such a run.
+
+`prune --keep 20` deletes all but the 20 newest runs, `prune --older-than 30d`
+those created more than 30 days ago (`12h`, `1d12h` and so on work too). It
+removes the rows from the database and the directory `runs/<run-id>/`. A run
+that is being executed is skipped and named. `--dry-run` only lists.
 
 `logs` prints every attempt, each below a `--- attempt N ---` line. Attempts
 after a resume are counted from 1 again and marked `(resume 1)`. `--attempt N`
@@ -428,7 +511,13 @@ An event looks like this (one JSON object per line):
 
 Event names: `run_started`, `run_resumed`, `workflow_changed`, `task_started`,
 `task_retry`, `task_succeeded`, `task_failed`, `task_skipped`,
-`task_upstream_failed`, `run_interrupted`, `run_finished`.
+`task_upstream_failed`, `tasks_reset`, `run_interrupted`, `run_finished`.
+
+The database uses SQLite's write-ahead log, so `status` can read while a run
+writes; expect `flowrunner.db-wal` and `flowrunner.db-shm` next to it. A
+statement waits up to 30 seconds for another process. The schema version is
+stored in the file, and a database written by a newer flowrunner is refused
+instead of being misread.
 
 ## Architecture
 
@@ -449,7 +538,7 @@ workflow.yml
  executor.py     one attempt = one child process, timeout, process-tree kill
      |
      +--> shell step:   the command itself
-     +--> python step:  python -m flowrunner.pyrunner payload.json result.json
+     +--> python step:  python -P pyrunner.py payload.json result.json
 ```
 
 | Module | Responsibility |
@@ -458,11 +547,11 @@ workflow.yml
 | `dag.py` | iterative DFS cycle detection, Kahn topological sort, execution levels |
 | `conditions.py` | parses `when` with `ast` and interprets a whitelisted subset |
 | `engine.py` | decides what is runnable, submits to a thread pool, records outcomes |
-| `executor.py` | runs one attempt as a subprocess, enforces the timeout |
+| `executor.py` | runs one attempt as a subprocess, enforces the timeout, stops the process group |
 | `pyrunner.py` | child-process entry point that imports and calls a Python step |
 | `store.py` | SQLite schema and thread-safe access; resume bookkeeping |
 | `logs.py` | JSON-lines event log with a console mirror; layout of the task logs |
-| `locks.py` | per-run lock (`flock` / `msvcrt.locking`) |
+| `locks.py` | per-run lock (`flock` / `msvcrt.locking`) and the probe `status` uses |
 | `schedule.py` | interval and cron triggers, foreground scheduler loop |
 | `cli.py` | argument parsing and output formatting |
 
@@ -487,22 +576,22 @@ Design decisions worth knowing:
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest
+python -m pytest                      # the test suite
+python -m pytest --cov=flowrunner     # with a coverage report
+ruff check .
+mypy src
+python -m build && twine check dist/*
 ```
 
-The suite has 197 tests and needs no network access. Most engine, CLI, log and
-trigger tests start real child processes; `test_processes.py` runs competing,
-killed and interrupted `flowrunner` processes. The signal, closed-pipe and
+The suite needs no network access. Most engine, CLI, log and trigger tests
+start real child processes; `test_processes.py` runs competing, killed and
+interrupted `flowrunner` processes. The signal, process-group, closed-pipe and
 daylight-saving tests need POSIX and are skipped on Windows.
 
-Last local result (Linux, Python 3.14.9):
-
-```
-197 passed in 19.49s
-```
-
-A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the same command
-on Ubuntu and Windows with Python 3.11 and 3.14 on every push.
+A GitHub Actions workflow (`.github/workflows/tests.yml`) runs on pushes to
+`main` and on pull requests: the tests on Ubuntu with Python 3.11 to 3.14, on
+Windows and on macOS, with a coverage floor on Linux, plus ruff, mypy and a
+package build.
 
 ## Limitations
 
@@ -516,8 +605,12 @@ on Ubuntu and Windows with Python 3.11 and 3.14 on every push.
   to large data rather than the data itself.
 - **The lock covers engines, not orphans.** If flowrunner itself is killed
   outright (`kill -9`), the lock is released at once, but tasks it had started
-  may keep running. Check for them before resuming. The lock also relies on
-  working file locks, which some network file systems do not provide.
+  may keep running. `status` shows such a run as `interrupted`; check for the
+  tasks before resuming. The lock also relies on working file locks, which
+  some network file systems do not provide.
+- **Background processes are stopped with their step** on Linux and macOS (see
+  [Stopping tasks](#stopping-tasks)). On Windows they are not, and a task gets
+  no warning before it is killed.
 - **Clean-up and resume.** A resume keeps successful tasks. If a clean-up task
   removes something an earlier, successful task created, that task is not
   repeated. Let the clean-up remove only what the repeated tasks create, or
@@ -527,14 +620,13 @@ on Ubuntu and Windows with Python 3.11 and 3.14 on every push.
   prints everything.
 - **Task ids that differ only in case** (`build`, `Build`) share files on
   case-insensitive file systems (Windows, macOS by default). Avoid them there.
-- **Cron support is basic**: numbers, `*`, lists, ranges and steps. No month or
-  weekday names, no `@daily` shortcuts, local time only, and no catch-up for
-  runs missed while the scheduler was not running.
+- **Cron is local time only**, has no `@reboot`, no seconds field and no
+  `L`/`W`/`#` extensions, and there is no catch-up for runs missed while the
+  scheduler was not running.
 - **Timeouts are per attempt** and are checked about ten times a second.
-- **Platform coverage.** The current test suite was run locally on Linux with
-  Python 3.11 and 3.14. The Windows half of the run lock has only been
-  type-checked there, and Ctrl+C has no automated test on Windows. macOS has
-  not been tested.
+- **Platform coverage.** Development and local test runs happen on Linux. The
+  Windows and macOS runs happen only in GitHub Actions. Ctrl+C has no
+  automated test on Windows, and the graceful stop does not exist there.
 - **Shell strings are passed to the platform shell as written.** Do not build
   them from untrusted input; prefer the list form or a Python step.
 
@@ -543,8 +635,7 @@ on Ubuntu and Windows with Python 3.11 and 3.14 on every push.
 Ideas, in rough order of usefulness; none of them is implemented:
 
 - Matrix / fan-out tasks generated from a list.
-- Jitter for retry delays and a run-level timeout.
-- Pruning of old runs and log files.
+- A run-level timeout.
 - An optional read-only HTML status page generated from the SQLite file.
 
 ## License
