@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import io
 import json
 import sys
 from collections.abc import Callable
@@ -48,12 +49,24 @@ def accepts_context(func: Callable[..., Any]) -> bool:
     )
 
 
+def _use_utf8_output() -> None:
+    """Write UTF-8 to the task log whatever the platform's default encoding is.
+
+    Output redirected to a file uses the ANSI code page on Windows, where
+    printing a character outside of it would crash the step.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the step described by the payload file and store its result."""
     arguments = sys.argv[1:] if argv is None else argv
     if len(arguments) != 2:
         print("usage: python -m flowrunner.pyrunner <payload.json> <result.json>", file=sys.stderr)
         return 2
+    _use_utf8_output()
     payload = json.loads(Path(arguments[0]).read_text(encoding="utf-8"))
     for entry in reversed(payload.get("sys_path", [])):
         if entry not in sys.path:

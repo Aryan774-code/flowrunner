@@ -1,0 +1,42 @@
+# Demonstrates trigger rules: a clean-up that always runs and an alert that only
+# runs after a failure.
+#
+#   flowrunner run examples/cleanup_and_notify.yml
+#   flowrunner run examples/cleanup_and_notify.yml --param simulate_outage=true
+#   flowrunner logs <run-id> alert
+#
+# In the second run 'cleanup' and 'alert' succeed, but the run is still 'failed'.
+
+name: cleanup_and_notify
+description: A clean-up step that always runs and an alert on failure.
+
+params:
+  simulate_outage: false
+  output_dir: output/cleanup
+
+tasks:
+  load_rates:
+    python: resilience_steps:load_rates
+    retries: 2
+    retry_delay: 0.1
+
+  convert_prices:
+    needs: load_rates
+    python: resilience_steps:convert_prices
+
+  deliver:
+    description: Fails while params.simulate_outage is true.
+    needs: convert_prices
+    python: resilience_steps:deliver
+
+  cleanup:
+    description: Runs whatever happened to 'deliver'.
+    needs: deliver
+    trigger: always
+    python: resilience_steps:cleanup
+
+  alert:
+    description: Runs only when 'deliver' failed or could not run.
+    needs: deliver
+    trigger: on_failure
+    python: resilience_steps:alert

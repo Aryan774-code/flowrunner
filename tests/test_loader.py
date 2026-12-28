@@ -10,6 +10,7 @@ import yaml
 
 from flowrunner.errors import WorkflowError
 from flowrunner.loader import load_workflow, parse_workflow
+from flowrunner.models import RetryPolicy
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
@@ -185,7 +186,69 @@ def test_load_workflow_records_path_hash_and_default_name(tmp_path: Path) -> Non
     assert len(workflow.source_hash) == 64
 
 
-@pytest.mark.parametrize("name", ["etl_pipeline.yml", "retry_and_resume.yml"])
+@pytest.mark.parametrize("name", ["etl_pipeline.yml", "retry_and_resume.yml", "cleanup_and_notify.yml"])
 def test_bundled_examples_are_valid(name: str) -> None:
     workflow = load_workflow(EXAMPLES / name)
     assert workflow.tasks
+
+
+def load_problems(tmp_path: Path, content: str | bytes) -> list[str]:
+    path = tmp_path / "workflow.yml"
+    path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    with pytest.raises(WorkflowError) as excinfo:
+        load_workflow(path)
+    return excinfo.value.problems
+
+
+def test_duplicate_keys_are_rejected(tmp_path: Path) -> None:
+    assert load_problems(tmp_path, "tasks:\n  a: {shell: one}\n  b: {shell: two}\n  a: {shell: three}\n") == [
+        "duplicate key 'a' on line 4"
+    ]
+    # Reported together with the other problems.
+    assert load_problems(tmp_path, "tasks:\n  a: {shell: one, shell: two, retrys: 1}\n") == [
+        "duplicate key 'shell' on line 2", "task 'a': unknown key 'retrys'",
+    ]
+
+
+def test_merge_keys_may_be_overridden(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.yml"
+    path.write_text(
+        "tasks:\n"
+        "  a: &base {shell: one, retries: 1, timeout: 5}\n"
+        "  b: &more {<<: *base, retries: 2}\n"
+        "  c: {<<: *more, retries: 3, shell: two}\n",
+        encoding="utf-8",
+    )
+    tasks = load_workflow(path).tasks
+    assert [(task.shell, task.retry.retries, task.timeout) for task in tasks.values()] == [
+        ("one", 1, 5.0), ("one", 2, 5.0), ("two", 3, 5.0),
+    ]
+
+
+def test_unreadable_content_is_a_workflow_error(tmp_path: Path) -> None:
+    assert "not valid UTF-8" in load_problems(tmp_path, b"# caf\xe9\ntasks: {a: {shell: x}}\n")[0]
+    assert "month must be in 1..12" in load_problems(tmp_path, "params: {d: 2026-13-45}\ntasks: {a: {shell: x}}\n")[0]
+
+
+@pytest.mark.parametrize("task_id", ["../evil", "a/b", "a\\b", "..", "a.b", "a\n", "", "C:a"])
+def test_task_ids_cannot_escape_the_log_directory(task_id: str) -> None:
+    with pytest.raises(WorkflowError, match="id must start with"):
+        parse_workflow({"tasks": {task_id: {"shell": "x"}}})
+
+
+def test_impossible_environment_names_and_numbers_are_rejected() -> None:
+    found = problems("tasks: {a: {shell: x, env: {'A=B': 1, '': 2}, retry_delay: 1" + "0" * 400 + "}}")
+    assert found == [
+        "task 'a': 'retry_delay' must be a number >= 0",
+        "task 'a': env: 'A=B' is not a valid environment variable name",
+        "task 'a': env: '' is not a valid environment variable name",
+    ]
+
+
+def test_schedule_that_never_fires_is_rejected() -> None:
+    assert any("never matches" in problem for problem in problems("schedule: {cron: '0 0 31 2 *'}\ntasks: {a: {shell: x}}"))
+
+
+def test_retry_delay_overflow_is_capped() -> None:
+    assert RetryPolicy(retries=5000, max_delay=5.0).delay_before(5000) == 5.0
+    assert RetryPolicy(retries=5000, delay=0.0).delay_before(5000) == 0.0

@@ -1,13 +1,18 @@
-"""Command-line interface: ``flowrunner validate | run | status | resume | schedule``."""
+"""Command-line interface: ``flowrunner validate | run | status | logs | resume | schedule``."""
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import signal
+import sqlite3
 import sys
+import threading
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,11 +20,12 @@ from typing import Any
 from flowrunner import __version__
 from flowrunner.dag import execution_levels
 from flowrunner.engine import DEFAULT_MAX_PARALLEL, Engine, RunSummary
-from flowrunner.errors import FlowrunnerError
+from flowrunner.errors import FlowrunnerError, WorkflowError
 from flowrunner.loader import load_workflow
+from flowrunner.logs import attempt_sections, read_log, task_log_path
 from flowrunner.models import Status
 from flowrunner.schedule import Scheduler, make_trigger
-from flowrunner.store import RunRecord, Store
+from flowrunner.store import RunRecord, Store, TaskRecord
 
 EXIT_OK = 0
 EXIT_RUN_FAILED = 1
@@ -71,10 +77,43 @@ def _short_time(value: str | None) -> str:
 def _print_summary(summary: RunSummary) -> None:
     counts = summary.counts
     parts = ", ".join(f"{counts[state]} {state}" for state in sorted(counts))
-    print(f"Run {summary.run_id}: {summary.status} ({parts}) in {summary.duration:.2f}s")
-    if not summary.ok:
-        print(f"Inspect with: flowrunner status {summary.run_id}")
-        print(f"Resume with:  flowrunner resume {summary.run_id}")
+    try:
+        print(f"Run {summary.run_id}: {summary.status} ({parts}) in {summary.duration:.2f}s")
+        if not summary.ok:
+            print(f"Inspect with: flowrunner status {summary.run_id}")
+            print(f"Resume with:  flowrunner resume {summary.run_id}")
+        sys.stdout.flush()
+    except OSError:  # nobody reads stdout any more; the exit code still tells the outcome
+        _discard_stdout()
+
+
+def _discard_stdout() -> None:
+    """Send further output nowhere, so that a closed pipe is not reported again at exit."""
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, sys.stdout.fileno())
+    os.close(devnull)
+
+
+@contextmanager
+def _terminate_like_ctrl_c() -> Iterator[None]:
+    """Treat SIGTERM and SIGHUP like Ctrl+C while a workflow is being executed.
+
+    Tasks run in process groups of their own. If the engine simply died, as it
+    does by default, they would carry on without anybody recording the result.
+    Signals that are ignored (``nohup``) stay ignored.
+    """
+    changed = []
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)  # there is no SIGHUP on Windows
+            if number is not None and signal.getsignal(number) == signal.SIG_DFL:
+                signal.signal(number, signal.default_int_handler)
+                changed.append(number)
+    try:
+        yield
+    finally:
+        for number in changed:
+            signal.signal(number, signal.SIG_DFL)
 
 
 # -- commands ---------------------------------------------------------------
@@ -202,6 +241,55 @@ def cmd_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_task_log(task: TaskRecord, path: Path, attempt: int | None) -> None:
+    """Print the stored output of one task, or only of one of its latest attempts."""
+    if not path.exists():
+        if attempt is not None:
+            raise FlowrunnerError(f"task '{task.task_id}' has no log (status: {task.status})")
+        print(f"(no log, status: {task.status})")
+        return
+    section = None
+    if attempt is not None:
+        sections = attempt_sections(path)
+        latest = max((entry.resume for entry in sections), default=0)
+        matching = [entry for entry in sections if entry.resume == latest and entry.attempt == attempt]
+        if not matching:
+            count = sum(entry.resume == latest for entry in sections)
+            raise FlowrunnerError(f"task '{task.task_id}' has {count} attempt(s), there is no attempt {attempt}")
+        section = matching[-1]
+    for line in read_log(path, section):
+        print(line)
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    """Print the stored output of one task, or of every task of a run."""
+    state_dir = _state_dir(args)
+    if args.attempt is not None and args.task is None:
+        raise FlowrunnerError("--attempt needs a TASK")
+    if not (state_dir / "flowrunner.db").exists():
+        raise FlowrunnerError(f"no run state found in {state_dir}")
+    with _open_store(args) as store:
+        run = store.get_run(args.run_id)
+        tasks = store.get_tasks(run.id)
+    run_dir = state_dir / "runs" / run.id
+
+    if args.task is not None:
+        # Only ids recorded for the run are turned into a path, never the argument itself.
+        for task in tasks:
+            if task.task_id == args.task:
+                _print_task_log(task, task_log_path(run_dir, task.task_id), args.attempt)
+                return EXIT_OK
+        known = ", ".join(task.task_id for task in tasks)
+        raise FlowrunnerError(f"run {run.id} has no task '{args.task}' (tasks: {known})")
+
+    for index, task in enumerate(tasks):
+        if index:
+            print()
+        print(f"==> {task.task_id} <==")
+        _print_task_log(task, task_log_path(run_dir, task.task_id), None)
+    return EXIT_OK
+
+
 def cmd_schedule(args: argparse.Namespace) -> int:
     """Run a workflow repeatedly on an interval or cron schedule (foreground)."""
     workflow = load_workflow(args.workflow)
@@ -221,7 +309,13 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         def job() -> None:
             nonlocal failures
             # Re-read the file on every tick so edits apply without a restart.
-            summary = engine.run(load_workflow(args.workflow), params)
+            try:
+                current = load_workflow(args.workflow)
+            except WorkflowError as exc:  # e.g. half-saved; the next tick may find it repaired
+                print(f"error: run not started: {exc}", file=sys.stderr, flush=True)
+                failures += 1
+                return
+            summary = engine.run(current, params)
             _print_summary(summary)
             failures += 0 if summary.ok else 1
 
@@ -267,6 +361,13 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true", help="print machine-readable JSON")
     status.set_defaults(handler=cmd_status)
 
+    logs = commands.add_parser("logs", parents=[common], help="print the stored output of a run's tasks")
+    logs.add_argument("run_id", help="run id (or unique prefix)")
+    logs.add_argument("task", nargs="?", metavar="TASK", help="only this task (default: every task of the run)")
+    logs.add_argument("--attempt", type=int, metavar="N",
+                      help="only attempt N, counted since the task was last run or resumed (default: all attempts)")
+    logs.set_defaults(handler=cmd_logs)
+
     resume = commands.add_parser("resume", parents=[common, execution],
                                  help="continue a failed run from the tasks that did not succeed")
     resume.add_argument("run_id", help="run id (or unique prefix) to resume")
@@ -286,9 +387,25 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``flowrunner`` console script. Returns the exit code."""
     args = build_parser().parse_args(argv)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="replace")  # task output may not fit the console's encoding
     try:
-        return int(args.handler(args))
+        if args.handler in (cmd_run, cmd_resume, cmd_schedule):
+            with _terminate_like_ctrl_c():
+                return int(args.handler(args))
+        code = int(args.handler(args))
+        sys.stdout.flush()
+        return code
     except FlowrunnerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except sqlite3.Error as exc:
+        print(f"error: state database {_state_dir(args) / 'flowrunner.db'}: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except BrokenPipeError:  # e.g. `flowrunner logs ... | head`
+        _discard_stdout()
+        return EXIT_RUN_FAILED
+    except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     except KeyboardInterrupt:

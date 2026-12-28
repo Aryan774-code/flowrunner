@@ -17,12 +17,14 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
+from flowrunner.logs import attempt_header
 from flowrunner.models import Task
 
 _POLL_SECONDS = 0.1
 _ERROR_TAIL_CHARS = 300
+_ERROR_TAIL_BYTES = 64 * 1024
 
 
 @dataclass
@@ -73,12 +75,24 @@ def _last_line(log_path: Path, offset: int) -> str:
     """Return the last non-empty line the attempt wrote to its log, if any."""
     try:
         with log_path.open("rb") as handle:
-            handle.seek(offset)
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(offset, size - _ERROR_TAIL_BYTES))  # a chatty task may have written gigabytes
             text = handle.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     return lines[-1][-_ERROR_TAIL_CHARS:] if lines else ""
+
+
+def _start_section(log_file: BinaryIO, attempt: int, resume: int) -> int:
+    """Write the header that separates attempts and return the offset after it."""
+    if log_file.seek(0, os.SEEK_END) > 0:
+        log_file.seek(-1, os.SEEK_END)
+        if log_file.read(1) != b"\n":  # the previous attempt ended in the middle of a line
+            log_file.write(b"\n")
+    log_file.write(attempt_header(attempt, resume).encode() + b"\n")
+    log_file.flush()
+    return log_file.tell()
 
 
 def run_attempt(
@@ -92,11 +106,13 @@ def run_attempt(
     context: dict[str, Any],
     sys_path: list[str],
     cancel: threading.Event,
+    resume: int = 0,
 ) -> AttemptResult:
     """Execute one attempt of ``task`` and wait for it to finish.
 
     The attempt ends when the process exits, when ``task.timeout`` elapses
-    (the process tree is killed) or when ``cancel`` is set.
+    (the process tree is killed) or when ``cancel`` is set. ``resume`` is the
+    number of times the run has been resumed; it only labels the log section.
     """
     started = time.monotonic()
     payload_path = work_dir / f"{task.id}.payload.json"
@@ -120,10 +136,8 @@ def run_attempt(
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True  # own process group, so the whole tree can be killed
 
-    with log_path.open("ab") as log_file:
-        log_file.write(f"--- attempt {attempt} ---\n".encode())
-        log_file.flush()
-        offset = log_file.tell()
+    with log_path.open("a+b") as log_file:
+        offset = _start_section(log_file, attempt, resume)
         try:
             process = subprocess.Popen(
                 command,
@@ -135,7 +149,7 @@ def run_attempt(
                 stderr=subprocess.STDOUT,
                 **popen_kwargs,
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # ValueError: a null byte in an argument or variable
             payload_path.unlink(missing_ok=True)
             return AttemptResult(ok=False, error=f"could not start process: {exc}", duration=time.monotonic() - started)
 

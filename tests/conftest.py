@@ -28,7 +28,8 @@ def add(a, b):
 
 
 def describe(context):
-    return {"params": context["params"], "outputs": context["outputs"], "attempt": context["attempt"]}
+    return {"params": context["params"], "outputs": context["outputs"], "attempt": context["attempt"],
+            "statuses": context["statuses"]}
 
 
 def read_env(name):

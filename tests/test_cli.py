@@ -151,3 +151,25 @@ def test_default_state_dir_is_created_in_the_working_directory(
     monkeypatch.setenv("FLOWRUNNER_HOME", str(tmp_path / "home"))
     assert run_cli("run", project / "tick.yml", "--quiet") == 0
     assert (tmp_path / "home" / "flowrunner.db").exists()
+
+
+def test_schedule_survives_a_broken_edit_of_the_workflow(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # The first run damages the workflow file, as a half-finished save would.
+    (tmp_path / "steps.py").write_text(
+        "from pathlib import Path\n\n\ndef damage():\n    Path('w.yml').write_text('tasks')\n", encoding="utf-8"
+    )
+    workflow = tmp_path / "w.yml"
+    workflow.write_text("tasks:\n  a: {python: 'steps:damage'}\n", encoding="utf-8")
+    code = run_cli("schedule", workflow, "--every", "0.05s", "--max-runs", "3", "-q", "--state-dir", tmp_path / "state")
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.count("error: run not started:") == 2
+    assert "Scheduler stopped after 3 run(s), 2 failed." in captured.out
+
+
+def test_unusable_state_is_reported_without_a_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "flowrunner.db").write_text("this is not a database " * 50, encoding="utf-8")
+    assert run_cli("status", "--state-dir", tmp_path) == 2
+    assert "file is not a database" in capsys.readouterr().err
+    assert run_cli("run", EXAMPLES / "etl_pipeline.yml", "--state-dir", tmp_path / "flowrunner.db") == 2
+    assert capsys.readouterr().err.startswith("error: ")

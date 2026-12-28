@@ -21,6 +21,28 @@ class Status:
     SATISFIED = frozenset({SUCCESS, SKIPPED})
     #: States that block downstream tasks.
     BLOCKING = frozenset({FAILED, UPSTREAM_FAILED})
+    #: States that do not change any more within one run or resume.
+    FINISHED = SATISFIED | BLOCKING
+
+
+class TriggerRule:
+    """When a task runs, given how its dependencies ended.
+
+    ``all_success``  every direct dependency succeeded or was skipped (default);
+                     otherwise the task becomes ``upstream_failed``.
+    ``always``       whatever the dependencies' outcome.
+    ``on_failure``   at least one direct dependency is ``failed`` or
+                     ``upstream_failed``; otherwise the task is ``skipped``.
+
+    The last two wait until everything upstream, direct or transitive, has
+    finished, so a clean-up step never overlaps with the work it cleans up.
+    """
+
+    ALL_SUCCESS = "all_success"
+    ALWAYS = "always"
+    ON_FAILURE = "on_failure"
+
+    ALL = (ALL_SUCCESS, ALWAYS, ON_FAILURE)
 
 
 @dataclass(frozen=True)
@@ -46,7 +68,13 @@ class RetryPolicy:
         """Return the pause in seconds before the given attempt number."""
         if attempt <= 1:
             return 0.0
-        return min(self.delay * self.backoff ** (attempt - 2), self.max_delay)
+        if self.delay == 0:
+            return 0.0
+        try:
+            delay = self.delay * self.backoff ** (attempt - 2)
+        except OverflowError:  # too large for a float, so certainly above the cap
+            return self.max_delay
+        return min(delay, self.max_delay)
 
 
 @dataclass(frozen=True)
@@ -69,6 +97,7 @@ class Task:
     when: str | None = None
     cwd: str | None = None
     description: str = ""
+    trigger: str = TriggerRule.ALL_SUCCESS
 
     @property
     def kind(self) -> str:

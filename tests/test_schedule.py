@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 
 import pytest
 
 from flowrunner.errors import ScheduleError
-from flowrunner.schedule import CronExpr, CronTrigger, IntervalTrigger, Scheduler, make_trigger, parse_interval
+from flowrunner.schedule import (
+    CronExpr,
+    CronTrigger,
+    IntervalTrigger,
+    Scheduler,
+    Trigger,
+    make_trigger,
+    parse_interval,
+)
 
 
 @pytest.mark.parametrize(
@@ -18,7 +28,7 @@ def test_parse_interval(value: str | int, seconds: float) -> None:
     assert parse_interval(value) == seconds
 
 
-@pytest.mark.parametrize("value", ["", "soon", "5x", "m5", "-3s", 0, "0s", "inf", True])
+@pytest.mark.parametrize("value", ["", "soon", "5x", "m5", "-3s", 0, "0s", "inf", True, "1e300", "99999999999d"])
 def test_parse_interval_rejects_invalid_values(value: str | int) -> None:
     with pytest.raises(ScheduleError):
         parse_interval(value)
@@ -67,7 +77,8 @@ def test_cron_rolls_over_months_and_years() -> None:
 
 @pytest.mark.parametrize(
     "expression",
-    ["* * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "a * * * *", "*/0 * * * *", "5-1 * * * *"],
+    ["* * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "a * * * *", "*/0 * * * *", "5-1 * * * *",
+     "*/ * * * *", "5/ * * * *", "+5 * * * *", "1_0 * * * *", "1-5-9 * * * *", ", * * * *"],
 )
 def test_cron_rejects_invalid_expressions(expression: str) -> None:
     with pytest.raises(ScheduleError):
@@ -143,3 +154,74 @@ def test_cron_scheduler_waits_for_matching_minutes() -> None:
 
     assert started == [datetime(2026, 1, 1, 12, 30), datetime(2026, 1, 1, 13, 0)]
     assert announced == started
+
+
+def test_cron_weekday_ranges_up_to_seven_and_steps() -> None:
+    assert CronExpr.parse("0 0 * * 5-7").weekdays == frozenset({5, 6, 0})
+    assert CronExpr.parse("0 0 * * 1-6/2").weekdays == frozenset({1, 3, 5})
+
+
+def test_cron_finds_leap_days_across_a_century() -> None:
+    assert CronExpr.parse("0 0 29 2 *").next_after(datetime(2097, 1, 1)) == datetime(2104, 2, 29)
+
+
+def test_long_waits_look_at_the_clock_again() -> None:
+    # The clock is moved an hour ahead during the first sleep (suspended laptop, manual change).
+    fake = FakeTime(datetime(2026, 1, 1, 12, 0, 30))
+    started: list[datetime] = []
+
+    def sleep(seconds: float) -> None:
+        fake.sleep(seconds + (3600 if not fake.sleeps else 0))
+
+    Scheduler(CronTrigger(CronExpr.parse("0 14 * * *")), lambda: started.append(fake.now), max_runs=1,
+              clock=fake.clock, sleep=sleep).run()
+    assert started == [datetime(2026, 1, 1, 14, 0)]
+
+
+@pytest.fixture
+def new_york() -> Iterator[None]:
+    """US Eastern time: clocks change on 8 March and 1 November 2026, at 02:00."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("the process time zone cannot be changed on this platform")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def simulate(trigger: Trigger, start: datetime, runs: int) -> list[str]:
+    """Return the local times at which a scheduler would start a five-second job."""
+    now = [start.timestamp()]
+    started: list[str] = []
+
+    def job() -> None:
+        started.append(time.strftime("%d %H:%M %Z", time.localtime(now[0])))
+        now[0] += 5
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    Scheduler(trigger, job, max_runs=runs, clock=lambda: datetime.fromtimestamp(now[0]), sleep=sleep).run()
+    return started
+
+
+@pytest.mark.parametrize(
+    ("option", "start", "expected"),
+    [
+        # Clocks go forward: 02:00 EST is 03:00 EDT.
+        ({"cron": "30 3 * * *"}, datetime(2026, 3, 8), ["08 03:30 EDT", "09 03:30 EDT"]),
+        ({"cron": "30 2 * * *"}, datetime(2026, 3, 8), ["08 03:30 EDT", "09 02:30 EDT"]),
+        ({"cron": "*/30 * * * *"}, datetime(2026, 3, 8, 1, 10), ["08 01:30 EST", "08 03:00 EDT", "08 03:30 EDT"]),
+        ({"every": "1h"}, datetime(2026, 3, 8, 0, 30), ["08 00:30 EST", "08 01:30 EST", "08 03:30 EDT", "08 04:30 EDT"]),
+        # Clocks go back: 01:00-02:00 happens twice.
+        ({"cron": "30 3 * * *"}, datetime(2026, 11, 1), ["01 03:30 EST", "02 03:30 EST"]),
+        ({"cron": "30 1 * * *"}, datetime(2026, 11, 1), ["01 01:30 EDT", "02 01:30 EST"]),
+        ({"cron": "*/30 * * * *"}, datetime(2026, 11, 1, 1, 10),
+         ["01 01:30 EDT", "01 01:00 EST", "01 01:30 EST", "01 02:00 EST"]),
+        ({"cron": "30 1 * * *"}, datetime(2026, 11, 1, 1, 10, fold=1), ["01 01:30 EST", "02 01:30 EST"]),
+        ({"every": "1h"}, datetime(2026, 11, 1, 0, 30), ["01 00:30 EDT", "01 01:30 EDT", "01 01:30 EST", "01 02:30 EST"]),
+    ],
+)
+def test_daylight_saving_time(new_york: None, option: dict[str, str], start: datetime, expected: list[str]) -> None:
+    assert simulate(make_trigger(**option), start, len(expected)) == expected  # type: ignore[arg-type]

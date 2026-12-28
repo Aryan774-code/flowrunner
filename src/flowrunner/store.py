@@ -16,8 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from flowrunner.dag import topological_order
 from flowrunner.errors import FlowrunnerError, RunNotFoundError
-from flowrunner.models import Status, Workflow
+from flowrunner.models import Status, TriggerRule, Workflow
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -91,6 +92,30 @@ class TaskRecord:
     duration: float | None
 
 
+def tasks_to_rerun(workflow: Workflow, previous: dict[str, str]) -> set[str]:
+    """Return the tasks a resume has to run or evaluate again.
+
+    ``previous`` maps task ids to their stored status. A task that succeeded is
+    kept, with two exceptions that only arise from ``always`` and
+    ``on_failure`` tasks, which can succeed below a failure:
+
+    * such a task is decided again when anything it needs is decided again, so
+      that a clean-up follows the repeated work;
+    * a task is repeated when one it needs had succeeded but is repeated.
+    """
+    rerun: set[str] = set()
+    for task_id in topological_order(workflow.graph):
+        task = workflow.tasks[task_id]
+        repeated = [need for need in task.needs if need in rerun]
+        if (
+            previous.get(task_id) != Status.SUCCESS
+            or (repeated and task.trigger != TriggerRule.ALL_SUCCESS)
+            or any(previous.get(need) == Status.SUCCESS for need in repeated)
+        ):
+            rerun.add(task_id)
+    return rerun
+
+
 class Store:
     """Thread-safe access to the flowrunner state database."""
 
@@ -100,8 +125,12 @@ class Store:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.executescript(_SCHEMA)
+        try:
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.executescript(_SCHEMA)
+        except sqlite3.Error:  # e.g. the file is not a database
+            self._conn.close()
+            raise
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -194,13 +223,16 @@ class Store:
     def prepare_resume(self, run_id: str, workflow: Workflow) -> list[str]:
         """Reset every unfinished task of a run to pending and return their ids.
 
-        Successful tasks keep their state and output. Skipped tasks are reset
-        too, because their ``when`` condition may evaluate differently now.
+        Successful tasks keep their state and output, except for clean-up tasks
+        whose dependencies run again (see :func:`tasks_to_rerun`). Skipped tasks
+        are reset too, because their ``when`` condition may evaluate differently now.
         Rows are also re-synchronised with the workflow file in case tasks were
         added or removed since the run was created.
         """
         with self._lock:
-            self._conn.execute("BEGIN")
+            # IMMEDIATE: this reads before it writes, and SQLite refuses to wait
+            # for another writer when a read transaction is upgraded.
+            self._conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = {
                     row["task_id"]: row["status"]
@@ -212,6 +244,7 @@ class Store:
                     self._conn.execute(
                         "DELETE FROM task_runs WHERE run_id = ? AND task_id = ?", (run_id, stale)
                     )
+                rerun = tasks_to_rerun(workflow, existing)
                 reset: list[str] = []
                 for position, task_id in enumerate(workflow.tasks):
                     if task_id not in existing:
@@ -220,7 +253,7 @@ class Store:
                             (run_id, task_id, position, Status.PENDING),
                         )
                         reset.append(task_id)
-                    elif existing[task_id] == Status.SUCCESS:
+                    elif task_id not in rerun:
                         self._conn.execute(
                             "UPDATE task_runs SET position = ? WHERE run_id = ? AND task_id = ?",
                             (position, run_id, task_id),

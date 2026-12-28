@@ -62,3 +62,16 @@ def summary(context: dict[str, Any]) -> str:
     message = f"delivered to {context['outputs']['deliver']['path']}"
     print(message)
     return message
+
+
+def cleanup() -> None:
+    """Stand-in for removing temporary resources."""
+    print("temporary files removed")
+
+
+def alert(context: dict[str, Any]) -> str:
+    """Stand-in for a notification: name the tasks that did not succeed."""
+    broken = [f"{task} ({status})" for task, status in context["statuses"].items() if status != "success"]
+    message = f"run {context['run_id']} needs attention: {', '.join(broken)}"
+    print(message)
+    return message

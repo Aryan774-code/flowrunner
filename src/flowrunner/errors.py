@@ -38,3 +38,7 @@ class ScheduleError(FlowrunnerError):
 
 class RunNotFoundError(FlowrunnerError):
     """No stored run matches the requested run id."""
+
+
+class RunLockedError(FlowrunnerError):
+    """Another process is executing the run right now."""

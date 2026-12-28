@@ -11,6 +11,10 @@ Two trigger types are supported:
 
 :class:`Scheduler` drives a trigger in the foreground. The clock and the sleep
 function are injectable so the loop can be tested without waiting.
+
+Times are naive local times, whose ``fold`` tells the two passes through the
+hour that is repeated when daylight saving time ends apart. Differences are
+always taken between instants, never between wall-clock readings.
 """
 
 from __future__ import annotations
@@ -20,13 +24,22 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
 from flowrunner.errors import ScheduleError
 
 _INTERVAL_PART = re.compile(r"(\d+(?:\.\d+)?)([smhd])")
 _UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+_MAX_INTERVAL = 36500 * 86400.0
+#: Look at the clock at least this often while waiting: it may be adjusted, or the machine suspended.
+_MAX_SLEEP = 60.0
+
+
+def _instant(moment: datetime) -> datetime:
+    """Convert a naive local (or an aware) time to UTC."""
+    # Not astimezone(): older Pythons shift a time that daylight saving skips the wrong way.
+    return datetime.fromtimestamp(moment.timestamp(), timezone.utc)
 
 
 def parse_interval(value: str | int | float) -> float:
@@ -52,28 +65,30 @@ def parse_interval(value: str | int | float) -> float:
                 ) from None
     if not math.isfinite(seconds) or seconds <= 0:
         raise ScheduleError(f"interval must be positive, got {value!r}")
+    if seconds > _MAX_INTERVAL:
+        raise ScheduleError(f"interval is too long: {value!r}")
     return seconds
 
 
 _CRON_FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day", 1, 31), ("month", 1, 12), ("weekday", 0, 7))
+_CRON_PART = re.compile(r"(?:\*|([0-9]+)(?:-([0-9]+))?)(?:/([0-9]+))?")
+# 29 February on a given weekday can be 40 years away (across 2100, not a leap year).
+_CRON_HORIZON = timedelta(days=366 * 41)
 
 
 def _parse_cron_field(text: str, name: str, low: int, high: int) -> frozenset[int]:
     values: set[int] = set()
     for part in text.split(","):
-        base, _, step_text = part.partition("/")
-        try:
-            step = int(step_text) if step_text else 1
-            if base == "*":
-                start, end = low, high
-            elif "-" in base:
-                start_text, end_text = base.split("-", 1)
-                start, end = int(start_text), int(end_text)
-            else:
-                start = int(base)
-                end = high if step_text else start
-        except ValueError:
-            raise ScheduleError(f"invalid cron {name} field: {text!r}") from None
+        match = _CRON_PART.fullmatch(part)
+        if match is None:
+            raise ScheduleError(f"invalid cron {name} field: {text!r}")
+        start_text, end_text, step_text = match.groups()
+        step = int(step_text) if step_text else 1
+        if start_text is None:  # "*"
+            start, end = low, high
+        else:
+            start = int(start_text)
+            end = int(end_text) if end_text else high if step_text else start
         if step < 1 or start > end or start < low or end > high:
             raise ScheduleError(f"cron {name} field out of range ({low}-{high}): {text!r}")
         values.update(range(start, end + 1, step))
@@ -136,7 +151,7 @@ class CronExpr:
     def next_after(self, moment: datetime) -> datetime:
         """Return the first matching minute strictly after ``moment``."""
         candidate = moment.replace(second=0, microsecond=0) + timedelta(minutes=1)
-        limit = candidate + timedelta(days=366 * 5)
+        limit = candidate + _CRON_HORIZON
         while candidate < limit:
             if candidate.month not in self.months:
                 year, month = (candidate.year + 1, 1) if candidate.month == 12 else (candidate.year, candidate.month + 1)
@@ -178,7 +193,10 @@ class IntervalTrigger:
         return now
 
     def following(self, previous: datetime, now: datetime) -> datetime:
-        return max(previous + timedelta(seconds=self.seconds), now)
+        due = _instant(previous) + timedelta(seconds=self.seconds)
+        if due <= _instant(now):
+            return now
+        return datetime.fromtimestamp(due.timestamp(), previous.tzinfo)  # sets `fold` where it matters
 
     def describe(self) -> str:
         return f"every {self.seconds:g}s"
@@ -186,15 +204,41 @@ class IntervalTrigger:
 
 @dataclass(frozen=True)
 class CronTrigger:
-    """Run at every minute matching a cron expression (local time)."""
+    """Run at every minute matching a cron expression (local time).
+
+    When clocks go forward, a time that does not exist that day runs shifted by
+    the change (02:30 becomes 03:30). When they go back, an expression that
+    names hours runs once, and one that covers every hour keeps its rhythm
+    through the repeated hour.
+    """
 
     expression: CronExpr
 
     def first(self, now: datetime) -> datetime:
-        return self.expression.next_after(now)
+        return self._next(now, now)
 
     def following(self, previous: datetime, now: datetime) -> datetime:
-        return self.expression.next_after(max(previous, now))
+        if self._every_hour:
+            return self._next(max(previous, now, key=_instant), now)
+        return self._next(max(previous, now), now)  # by wall clock: not again in the repeated hour
+
+    @property
+    def _every_hour(self) -> bool:
+        return len(self.expression.hours) == 24
+
+    def _next(self, base: datetime, now: datetime) -> datetime:
+        candidate = self.expression.next_after(base)
+        if _instant(candidate) <= _instant(now):
+            candidate = candidate.replace(fold=1)  # we are in the second pass already
+        elif self._every_hour and _instant(candidate) - _instant(base) > candidate - base:
+            # Clocks go back in between, so walk through real minutes to see the repeated ones.
+            moment = _instant(base.replace(second=0, microsecond=0)) + timedelta(minutes=1)
+            while moment < _instant(candidate):
+                local = datetime.fromtimestamp(moment.timestamp(), base.tzinfo)
+                if self.expression.matches(local):
+                    return local
+                moment += timedelta(minutes=1)
+        return candidate
 
     def describe(self) -> str:
         return f"cron '{self.expression.source}'"
@@ -206,7 +250,9 @@ def make_trigger(*, every: str | int | float | None = None, cron: str | None = N
         raise ScheduleError("a schedule needs exactly one of 'every' and 'cron'")
     if every is not None:
         return IntervalTrigger(parse_interval(every))
-    return CronTrigger(CronExpr.parse(str(cron)))
+    expression = CronExpr.parse(str(cron))
+    expression.next_after(datetime(2000, 1, 1))  # reject e.g. 31 February now, not when the scheduler starts
+    return CronTrigger(expression)
 
 
 class Scheduler:
@@ -239,12 +285,16 @@ class Scheduler:
         runs = 0
         next_time = self.trigger.first(self._clock())
         while self.max_runs is None or runs < self.max_runs:
-            delay = (next_time - self._clock()).total_seconds()
-            if delay > 0:
-                if self._on_wait is not None:
-                    self._on_wait(next_time)
-                self._sleep(delay)
+            delay = self._seconds_until(next_time)
+            if delay > 0 and self._on_wait is not None:
+                self._on_wait(next_time)
+            while delay > 0:
+                self._sleep(min(delay, _MAX_SLEEP))
+                delay = self._seconds_until(next_time)
             self.job()
             runs += 1
             next_time = self.trigger.following(next_time, self._clock())
         return runs
+
+    def _seconds_until(self, moment: datetime) -> float:
+        return (_instant(moment) - _instant(self._clock())).total_seconds()

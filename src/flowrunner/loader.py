@@ -17,11 +17,11 @@ import yaml
 from flowrunner.conditions import Condition
 from flowrunner.dag import find_cycle, upstream_of
 from flowrunner.errors import ConditionError, ScheduleError, WorkflowError
-from flowrunner.models import RetryPolicy, Task, Workflow
+from flowrunner.models import RetryPolicy, Task, TriggerRule, Workflow
 from flowrunner.schedule import make_trigger
 
-_TASK_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-_PYTHON_TARGET = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_][\w.]*$")
+_TASK_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+_PYTHON_TARGET = re.compile(r"[A-Za-z_][\w.]*:[A-Za-z_][\w.]*")
 
 _WORKFLOW_KEYS = {"name", "description", "env", "params", "max_parallel", "schedule", "tasks"}
 _TASK_KEYS = {
@@ -37,8 +37,33 @@ _TASK_KEYS = {
     "retry_max_delay",
     "timeout",
     "when",
+    "trigger",
     "cwd",
 }
+
+
+class _Loader(yaml.SafeLoader):
+    """A ``SafeLoader`` that records duplicate keys.
+
+    PyYAML silently keeps the last of two equal keys, which would drop a whole
+    task without a word. The check runs while composing, before ``<<`` merges
+    are expanded, so overriding a merged key stays legal.
+    """
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self.duplicates: list[str] = []
+
+    def compose_mapping_node(self, anchor: Any) -> yaml.MappingNode:
+        node = super().compose_mapping_node(anchor)
+        seen: set[tuple[str, str]] = set()
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue
+            if (key.tag, key.value) in seen:
+                self.duplicates.append(f"duplicate key '{key.value}' on line {key.start_mark.line + 1}")
+            seen.add((key.tag, key.value))
+        return node
 
 
 def load_workflow(path: str | Path) -> Workflow:
@@ -52,12 +77,27 @@ def load_workflow(path: str | Path) -> Workflow:
         text = file_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise WorkflowError(f"cannot read workflow file: {exc.strerror or exc}", str(file_path)) from exc
+    except UnicodeDecodeError as exc:
+        raise WorkflowError(f"workflow file is not valid UTF-8: {exc}", str(file_path)) from exc
     try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        loader = _Loader(text)
+        try:
+            data = loader.get_single_data()
+        finally:
+            loader.dispose()
+    except (yaml.YAMLError, ValueError) as exc:  # ValueError: e.g. the date 2026-13-45
         raise WorkflowError(f"invalid YAML: {exc}", str(file_path)) from exc
     source_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return parse_workflow(data, path=file_path.resolve(), source_hash=source_hash)
+    resolved = file_path.resolve()
+    try:
+        workflow = parse_workflow(data, path=resolved, source_hash=source_hash)
+    except WorkflowError as exc:
+        if not loader.duplicates:
+            raise
+        raise WorkflowError([*loader.duplicates, *exc.problems], exc.source) from exc
+    if loader.duplicates:
+        raise WorkflowError(loader.duplicates, str(resolved))
+    return workflow
 
 
 def parse_workflow(data: Any, *, path: Path | None = None, source_hash: str = "") -> Workflow:
@@ -130,6 +170,9 @@ def _string_mapping(value: Any, label: str, problems: list[str]) -> dict[str, st
         if not isinstance(key, str) or isinstance(item, (dict, list)) or item is None:
             problems.append(f"{label}: entry {key!r} must map a string name to a scalar value")
             continue
+        if not key or "=" in key or "\0" in key:
+            problems.append(f"{label}: {key!r} is not a valid environment variable name")
+            continue
         result[key] = str(item).lower() if isinstance(item, bool) else str(item)
     return result
 
@@ -142,7 +185,7 @@ def _number(spec: dict[str, Any], key: str, label: str, problems: list[str], *, 
         return None
     valid = not isinstance(value, bool) and isinstance(value, int if integer else (int, float))
     if valid:
-        valid = value > minimum if exclusive else value >= minimum
+        valid = (value > minimum if exclusive else value >= minimum) and (integer or _fits_float(value))
     if not valid:
         kind = "an integer" if integer else "a number"
         bound = f"> {minimum:g}" if exclusive else f">= {minimum:g}"
@@ -151,9 +194,18 @@ def _number(spec: dict[str, Any], key: str, label: str, problems: list[str], *, 
     return value
 
 
+def _fits_float(value: int | float) -> bool:
+    """Return False for an integer literal that is too large for a float."""
+    try:
+        float(value)
+    except OverflowError:
+        return False
+    return True
+
+
 def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
     label = f"task '{task_id}'"
-    if not isinstance(task_id, str) or not _TASK_ID.match(task_id):
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
         problems.append(f"{label}: id must start with a letter or '_' and contain only letters, digits, '_' and '-'")
         return None
     if not isinstance(spec, dict):
@@ -173,7 +225,7 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
             shell = tuple(shell)
         elif not (isinstance(shell, str) and shell.strip()):
             problems.append(f"{label}: 'shell' must be a command string or a non-empty list of strings")
-    if python is not None and not (isinstance(python, str) and _PYTHON_TARGET.match(python)):
+    if python is not None and not (isinstance(python, str) and _PYTHON_TARGET.fullmatch(python)):
         problems.append(f"{label}: 'python' must look like 'package.module:callable'")
 
     args = spec.get("args") or {}
@@ -217,6 +269,14 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
             except ConditionError as exc:
                 problems.append(f"{label}: {exc}")
 
+    trigger = spec.get("trigger")
+    if trigger is None:
+        trigger = TriggerRule.ALL_SUCCESS
+    elif trigger not in TriggerRule.ALL:
+        problems.append(f"{label}: 'trigger' must be one of {', '.join(TriggerRule.ALL)}")
+    elif trigger != TriggerRule.ALL_SUCCESS and not needs_raw:
+        problems.append(f"{label}: 'trigger: {trigger}' requires 'needs': it reacts to how those tasks end")
+
     cwd = spec.get("cwd")
     if cwd is not None and not isinstance(cwd, str):
         problems.append(f"{label}: 'cwd' must be a path string")
@@ -237,6 +297,7 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
         when=when,
         cwd=cwd,
         description=str(spec.get("description") or ""),
+        trigger=trigger,
     )
 
 

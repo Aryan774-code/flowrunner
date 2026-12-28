@@ -75,6 +75,8 @@ class Condition:
             self._tree = ast.parse(self.source, mode="eval")
         except SyntaxError as exc:
             raise ConditionError(f"invalid syntax in condition {self.source!r}: {exc.msg}") from exc
+        except (ValueError, MemoryError, RecursionError) as exc:  # a null byte, or absurdly deep nesting
+            raise ConditionError(f"cannot parse condition {self.source[:80]!r}: {exc}") from exc
         self._validate()
 
     def _validate(self) -> None:

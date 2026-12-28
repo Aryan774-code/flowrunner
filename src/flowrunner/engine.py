@@ -2,9 +2,10 @@
 
 The engine keeps one loop on the calling thread. On every pass it
 
-1. marks tasks whose dependencies failed as ``upstream_failed``,
-2. evaluates ``when`` for tasks whose dependencies are all satisfied and
-   either skips them or hands them to a thread pool,
+1. applies the trigger rule of every task whose dependencies have ended, which
+   marks some as ``upstream_failed`` or ``skipped``,
+2. evaluates ``when`` for the tasks that may run and either skips them or hands
+   them to a thread pool,
 3. waits for the first running task to finish and records its outcome.
 
 Independent tasks therefore run in parallel (bounded by ``max_parallel``),
@@ -14,6 +15,7 @@ keep going so that a later ``resume`` has as little left to do as possible.
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import threading
@@ -30,8 +32,9 @@ from flowrunner.dag import topological_order, upstream_of
 from flowrunner.errors import ConditionError, FlowrunnerError
 from flowrunner.executor import AttemptResult, run_attempt
 from flowrunner.loader import load_workflow
-from flowrunner.logs import EventLog
-from flowrunner.models import Status, Task, Workflow
+from flowrunner.locks import RunLock
+from flowrunner.logs import EventLog, task_log_path
+from flowrunner.models import Status, Task, TriggerRule, Workflow
 from flowrunner.store import Store, utc_now
 
 DEFAULT_MAX_PARALLEL = 4
@@ -73,6 +76,19 @@ def _param_env(params: dict[str, Any]) -> dict[str, str]:
     return result
 
 
+def _plain_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Convert parameters to plain JSON data.
+
+    They are stored as JSON, so without this a YAML date would be a ``date`` in
+    the first run and a string after a resume, and ``when`` could flip.
+    """
+    try:
+        plain: dict[str, Any] = json.loads(json.dumps(params, default=str))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise FlowrunnerError(f"run parameters cannot be stored as JSON: {exc}") from exc
+    return plain
+
+
 class Engine:
     """Runs and resumes workflows, persisting every state change to a :class:`Store`."""
 
@@ -96,10 +112,11 @@ class Engine:
 
     def run(self, workflow: Workflow, params: dict[str, Any] | None = None) -> RunSummary:
         """Start a new run of ``workflow`` and block until it finishes."""
-        merged = {**workflow.params, **(params or {})}
+        merged = _plain_params({**workflow.params, **(params or {})})
         run_id = new_run_id()
-        self.store.create_run(run_id, workflow, merged)
-        return self._execute(workflow, run_id, merged, resumed=False)
+        with self._lock(run_id):
+            self.store.create_run(run_id, workflow, merged)
+            return self._execute(workflow, run_id, merged)
 
     def resume(
         self,
@@ -113,7 +130,23 @@ class Engine:
         Tasks that already succeeded are not run again; their stored outputs
         remain available to downstream steps. The workflow file is re-read, so
         a fix made to it (or to a step) since the failure takes effect.
+
+        Raises :class:`RunLockedError` when the run is still being executed.
         """
+        with self._lock(self.store.get_run(run_id).id) as lock:
+            return self._resume_locked(lock.run_id, params, workflow)
+
+    def _lock(self, run_id: str) -> RunLock:
+        """Return the lock that must be held while a run is executed."""
+        run_dir = self._run_dir(run_id)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return RunLock(run_dir / "run.lock", run_id)
+
+    def _run_dir(self, run_id: str) -> Path:
+        return self.state_dir / "runs" / run_id
+
+    def _resume_locked(self, run_id: str, params: dict[str, Any] | None, workflow: Workflow | None) -> RunSummary:
+        # Read under the lock: the previous holder may just have finished the run.
         record = self.store.get_run(run_id)
         if record.status == Status.SUCCESS:
             raise FlowrunnerError(f"run {record.id} already succeeded; nothing to resume")
@@ -122,10 +155,11 @@ class Engine:
                 raise FlowrunnerError(f"run {record.id} has no workflow file recorded; pass the workflow explicitly")
             workflow = load_workflow(record.workflow_path)
         changed = bool(record.workflow_hash) and record.workflow_hash != workflow.source_hash
-        merged = {**workflow.params, **record.params, **(params or {})}
+        merged = _plain_params({**workflow.params, **record.params, **(params or {})})
         reset = self.store.prepare_resume(record.id, workflow)
         self.store.update_run(record.id, params=merged)
-        return self._execute(workflow, record.id, merged, resumed=True, reset=reset, workflow_changed=changed)
+        return self._execute(workflow, record.id, merged, resume=record.resumes + 1, reset=reset,
+                             workflow_changed=changed)
 
     # -- scheduling loop ---------------------------------------------------
 
@@ -135,12 +169,11 @@ class Engine:
         run_id: str,
         params: dict[str, Any],
         *,
-        resumed: bool,
+        resume: int = 0,
         reset: list[str] | None = None,
         workflow_changed: bool = False,
     ) -> RunSummary:
-        run_dir = self.state_dir / "runs" / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = self._run_dir(run_id)
         records = {record.task_id: record for record in self.store.get_tasks(run_id)}
         status = {task_id: records[task_id].status for task_id in workflow.tasks}
         attempts = {task_id: records[task_id].attempts for task_id in workflow.tasks}
@@ -154,7 +187,7 @@ class Engine:
 
         with EventLog(run_dir / "events.jsonl", run_id, self.console) as log:
             self.store.update_run(run_id, status=Status.RUNNING, started_at=utc_now())
-            if resumed:
+            if resume:
                 kept = len(workflow.tasks) - len(reset or [])
                 log.emit(
                     "run_resumed",
@@ -178,7 +211,7 @@ class Engine:
             try:
                 while True:
                     self._schedule(workflow, run_id, params, order, upstream, status, attempts, outputs, futures, pool,
-                                   log, cancel, run_dir)
+                                   log, cancel, run_dir, resume)
                     if not futures:
                         break
                     # A timed wait keeps Ctrl+C responsive on Windows, where an untimed
@@ -189,10 +222,17 @@ class Engine:
                         self._record(run_id, task_id, future.result(), status, outputs, log)
             except KeyboardInterrupt:
                 interrupted = True
+                # Withdraw tasks still queued for a worker first: they stay pending.
+                running = {future: task_id for future, task_id in futures.items() if not future.cancel()}
                 cancel.set()
                 log.emit("run_interrupted", "interrupted, stopping running tasks", level="warning")
-                for future, task_id in list(futures.items()):
+                for future, task_id in running.items():
                     self._record(run_id, task_id, future.result(), status, outputs, log)
+            except BaseException:  # e.g. the database is gone: do not leave tasks running unattended
+                for future in futures:
+                    future.cancel()
+                cancel.set()
+                raise
             finally:
                 pool.shutdown(wait=True)
 
@@ -231,6 +271,7 @@ class Engine:
         log: EventLog,
         cancel: threading.Event,
         run_dir: Path,
+        resume: int,
     ) -> None:
         """Resolve every task that can be decided now; submit the runnable ones."""
         submitted = set(futures.values())
@@ -241,9 +282,8 @@ class Engine:
                 if status[task_id] != Status.PENDING or task_id in submitted:
                     continue
                 task = workflow.tasks[task_id]
-                needs = [status[need] for need in task.needs]
-                if any(state in Status.BLOCKING for state in needs):
-                    failed = [need for need in task.needs if status[need] in Status.BLOCKING]
+                failed = [need for need in task.needs if status[need] in Status.BLOCKING]
+                if failed and task.trigger == TriggerRule.ALL_SUCCESS:
                     status[task_id] = Status.UPSTREAM_FAILED
                     self.store.update_task(
                         run_id, task_id, status=Status.UPSTREAM_FAILED, error=f"upstream failed: {', '.join(failed)}"
@@ -252,7 +292,15 @@ class Engine:
                              task=task_id, level="warning")
                     progressed = True
                     continue
-                if not all(state in Status.SATISFIED for state in needs):
+                # Clean-up style tasks wait for everything upstream. Their direct
+                # dependencies can be blocked while a sibling branch is still busy.
+                awaited = task.needs if task.trigger == TriggerRule.ALL_SUCCESS else upstream[task_id]
+                if not all(status[other] in Status.FINISHED for other in awaited):
+                    continue
+                if task.trigger == TriggerRule.ON_FAILURE and not failed:
+                    self._skip(run_id, task_id, "no dependency failed (trigger: on_failure)", status, log,
+                               trigger=task.trigger)
+                    progressed = True
                     continue
 
                 env = self._task_env(workflow, task, run_id, params)
@@ -262,7 +310,10 @@ class Engine:
                         "env": env,
                         "tasks": {
                             other: {"status": status[other], "output": outputs.get(other), "attempts": attempts[other]}
+                            # `tasks[params.x]` is not checked by the loader. Like `outputs`
+                            # below, it must not expose a state that depends on timing.
                             for other in workflow.tasks
+                            if other in upstream[task_id]
                         },
                     }
                     try:
@@ -275,10 +326,7 @@ class Engine:
                         progressed = True
                         continue
                     if not should_run:
-                        status[task_id] = Status.SKIPPED
-                        self.store.update_task(run_id, task_id, status=Status.SKIPPED, finished_at=utc_now())
-                        log.emit("task_skipped", f"skipped: condition is false ({task.when})", task=task_id,
-                                 when=task.when)
+                        self._skip(run_id, task_id, f"condition is false ({task.when})", status, log, when=task.when)
                         progressed = True
                         continue
 
@@ -293,12 +341,22 @@ class Engine:
                         for other in workflow.tasks
                         if other in upstream[task_id] and status[other] == Status.SUCCESS
                     },
+                    # Lets a notification step say what went wrong.
+                    "statuses": {other: status[other] for other in workflow.tasks if other in upstream[task_id]},
                     "workflow_dir": str(workflow.base_dir),
                     "state_dir": str(self.state_dir),
                 }
-                future = pool.submit(self._run_task, workflow, task, run_id, env, context, attempts, log, cancel, run_dir)
+                future = pool.submit(self._run_task, workflow, task, run_id, env, context, attempts, log, cancel, run_dir,
+                                     resume)
                 futures[future] = task_id
                 submitted.add(task_id)
+
+    def _skip(self, run_id: str, task_id: str, reason: str, status: dict[str, str], log: EventLog,
+              **fields: Any) -> None:
+        """Mark a task as skipped."""
+        status[task_id] = Status.SKIPPED
+        self.store.update_task(run_id, task_id, status=Status.SKIPPED, finished_at=utc_now())
+        log.emit("task_skipped", f"skipped: {reason}", task=task_id, **fields)
 
     def _record(
         self,
@@ -354,6 +412,7 @@ class Engine:
         log: EventLog,
         cancel: threading.Event,
         run_dir: Path,
+        resume: int,
     ) -> AttemptResult:
         """Run a task with its retry policy. Executes on a worker thread."""
         started = time.monotonic()
@@ -362,6 +421,9 @@ class Engine:
         result = AttemptResult(ok=False, error="not started")
         try:
             for attempt in range(1, policy.max_attempts + 1):
+                if cancel.is_set():
+                    result = AttemptResult(ok=False, error="cancelled", cancelled=True)
+                    break
                 attempts[task.id] = attempt
                 fields: dict[str, Any] = {"status": Status.RUNNING, "attempts": attempt}
                 if attempt == 1:
@@ -373,19 +435,20 @@ class Engine:
                     task,
                     env={**env, "FLOWRUNNER_ATTEMPT": str(attempt)},
                     cwd=cwd,
-                    log_path=run_dir / f"{task.id}.log",
+                    log_path=task_log_path(run_dir, task.id),
                     work_dir=run_dir,
                     attempt=attempt,
                     context={**context, "attempt": attempt},
                     sys_path=[str(workflow.base_dir)],
                     cancel=cancel,
+                    resume=resume,
                 )
                 if result.ok or result.cancelled or attempt == policy.max_attempts:
                     break
                 delay = policy.delay_before(attempt + 1)
                 log.emit("task_retry", f"attempt {attempt} failed ({result.error}); retrying in {delay:g}s",
                          task=task.id, level="warning", attempt=attempt, error=result.error, delay=delay)
-                if cancel.wait(delay):
+                if cancel.wait(min(delay, threading.TIMEOUT_MAX)):
                     result.cancelled = True
                     result.error = "cancelled"
                     break

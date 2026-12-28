@@ -35,6 +35,7 @@ def test_outputs_params_and_env_reach_the_steps(project: Project) -> None:
         "params": {"region": "north", "rows": 9},  # --param overrides the workflow default
         "outputs": {"total": 3},
         "attempt": 1,
+        "statuses": {"total": Status.SUCCESS},
     }
     assert tasks["stage"].output == "task-level"  # task env beats workflow env
     assert tasks["shared"].output == "from-workflow"
@@ -269,3 +270,51 @@ def test_resume_can_fail_again_and_accepts_id_prefix_and_new_params(project: Pro
 def test_resume_unknown_run(project: Project) -> None:
     with pytest.raises(RunNotFoundError):
         project.engine().resume("20000101-000000-ffffff")
+
+
+def test_very_long_retry_delays_do_not_break_the_task(project: Project) -> None:
+    # The uncapped delay of the third attempt, 0.001 * 1e200 ** 2, does not fit in a float.
+    summary = project.run(
+        """
+        tasks:
+          a: {python: "steps:flaky", args: {succeed_on: 4}, retries: 3, retry_delay: 0.001,
+              retry_backoff: 1.0e+200, retry_max_delay: 0.002}
+        """
+    )
+    assert summary.ok
+
+
+def test_date_parameters_compare_the_same_in_a_run_and_its_resume(project: Project) -> None:
+    text = """
+        params: {day: 2026-01-02}
+        tasks:
+          gate: {python: "steps:require_file", args: {path: approved.flag}}
+          dated: {python: "steps:add", args: {a: 1, b: 1}, when: "params.day == '2026-01-02'"}
+        """
+    failed = project.run(text)
+    assert failed.tasks["dated"] == Status.SUCCESS
+    assert project.store.get_run(failed.run_id).params == {"day": "2026-01-02"}
+
+
+def test_parameters_that_are_not_json_are_reported(project: Project) -> None:
+    with pytest.raises(FlowrunnerError, match="cannot be stored as JSON"):
+        project.run("params: {nested: {2026-01-02: x}}\ntasks: {a: {python: 'steps:fail'}}")
+    assert project.store.list_runs() == []
+
+
+def test_a_condition_cannot_see_tasks_that_are_not_upstream(project: Project) -> None:
+    # The loader cannot check a computed task id, and 'b' may be in any state here.
+    summary = project.run(
+        """
+        params: {which: b}
+        tasks:
+          a: {python: "steps:fail", when: "tasks[params.which].status == 'pending'"}
+          b: {python: "steps:add", args: {a: 1, b: 1}}
+        """
+    )
+    assert summary.tasks == {"a": Status.SKIPPED, "b": Status.SUCCESS}
+
+
+def test_null_byte_in_a_command_is_a_normal_failure(project: Project) -> None:
+    summary = project.run('tasks: {a: {shell: ["echo", "a\\0b"]}}')
+    assert project.tasks(summary.run_id)["a"].error.startswith("could not start process")

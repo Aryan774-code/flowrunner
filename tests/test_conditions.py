@@ -76,3 +76,9 @@ def test_type_errors_are_reported_as_condition_errors() -> None:
 def test_referenced_tasks() -> None:
     condition = Condition("tasks.clean.output.kept > 0 and tasks['probe'].status == 'skipped'")
     assert condition.referenced_tasks() == {"clean", "probe"}
+
+
+def test_unparsable_sources_are_condition_errors() -> None:
+    for source in ("params.a\0", "-" * 100_000 + "1"):
+        with pytest.raises(ConditionError):
+            Condition(source)

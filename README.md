@@ -5,7 +5,7 @@ YAML as a graph of tasks; flowrunner validates the graph, runs independent tasks
 in parallel, retries and times out failing steps, records every state change in
 SQLite, and can resume a failed run from the tasks that did not succeed.
 
-It is a small, readable codebase (about 2,300 lines including docstrings, one runtime dependency)
+It is a small, readable codebase (about 2,900 lines including docstrings, one runtime dependency)
 meant for local automation, scheduled scripts and for learning how a DAG
 scheduler works. It is not a replacement for Airflow, Prefect or Dagster.
 
@@ -28,18 +28,20 @@ flowrunner sits in between. One YAML file, one command, one SQLite file:
 
 - YAML workflows: tasks with `needs`, `shell` or `python` steps, `env`, `args`,
   `retries` with exponential backoff, `timeout`, conditional `when`.
-- Strict validation with all problems reported at once: unknown keys, unknown or
+- Strict validation with all problems reported at once: unknown and duplicate keys, unknown or
   self dependencies, dependency cycles (with the cycle path), invalid `when`
   expressions, invalid schedules.
 - Topological scheduling with parallel execution, bounded by `max_parallel`.
 - Per-run state in SQLite (standard library `sqlite3`).
 - Resume: successful tasks are kept, including their outputs; the rest re-run.
+- Trigger rules (`always`, `on_failure`) for clean-up and notification tasks.
+- A per-run lock, so two processes cannot execute the same run at once.
 - Python steps return JSON values that downstream steps and `when` conditions
   can read.
 - A safe `when` evaluator built on `ast` (no `eval`).
 - A foreground scheduler: fixed interval or five-field cron expressions.
-- Runs on Windows, macOS and Linux. Developed and tested on Windows with
-  Python 3.14; see [Limitations](#limitations) for what has not been verified.
+- Written for Windows, macOS and Linux. See [Limitations](#limitations) for
+  what has been tested where.
 
 ## Install
 
@@ -64,10 +66,10 @@ The only runtime dependency is [PyYAML](https://pypi.org/project/PyYAML/).
 
 ## Quick start
 
-The repository ships two example workflows that use only Python steps and the
+The repository ships three example workflows that use only Python steps and the
 standard library, so they run the same way on every platform and need no
-network access. All output below was copied from real runs on Windows 11 with
-Python 3.14 (run ids, times and durations will differ on your machine).
+network access. All output below was copied from real runs on Windows 11, and in
+[Clean up and notify](#clean-up-and-notify) on Linux, with Python 3.14 (run ids, times and durations will differ on your machine).
 
 ### Validate
 
@@ -185,6 +187,57 @@ RUN ID                  WORKFLOW          STATUS   CREATED (UTC)        TASKS
 20261228-061043-f4bd7e  etl_pipeline      success  2026-12-28 06:10:43  6/6 done, 0 failed
 ```
 
+### Clean up and notify
+
+The third example has a `cleanup` task with `trigger: always` and an `alert`
+task with `trigger: on_failure`. Both succeed, and the run is still `failed`:
+
+```console
+$ flowrunner run examples/cleanup_and_notify.yml --param simulate_outage=true
+[23:41:56] run                started cleanup_and_notify (20261228-181156-8ad6ae): 5 task(s), max_parallel=4
+[23:41:56] load_rates         started (attempt 1/3)
+[23:41:56] load_rates         WARNING: attempt 1 failed (exit code 1: ConnectionError: simulated flaky source (attempt 1)); retrying in 0.1s
+[23:41:56] load_rates         started (attempt 2/3)
+[23:41:56] load_rates         WARNING: attempt 2 failed (exit code 1: ConnectionError: simulated flaky source (attempt 2)); retrying in 0.2s
+[23:41:56] load_rates         started (attempt 3/3)
+[23:41:57] load_rates         success in 0.51s
+[23:41:57] convert_prices     started (attempt 1/1)
+[23:41:57] convert_prices     success in 0.07s
+[23:41:57] deliver            started (attempt 1/1)
+[23:41:57] deliver            ERROR: failed: exit code 1: RuntimeError: simulated outage: delivery target unavailable
+[23:41:57] cleanup            started (attempt 1/1)
+[23:41:57] alert              started (attempt 1/1)
+[23:41:57] alert              success in 0.04s
+[23:41:57] cleanup            success in 0.07s
+[23:41:57] run                ERROR: finished: failed (1 failed, 4 success) in 0.74s
+Run 20261228-181156-8ad6ae: failed (1 failed, 4 success) in 0.74s
+Inspect with: flowrunner status 20261228-181156-8ad6ae
+Resume with:  flowrunner resume 20261228-181156-8ad6ae
+```
+
+`logs` prints what a task wrote. Here `alert` used the statuses it was given:
+
+```console
+$ flowrunner logs 20261228-181156-8ad6ae alert
+--- attempt 1 ---
+run 20261228-181156-8ad6ae needs attention: deliver (failed)
+```
+
+A resume repeats `cleanup` after the repeated `deliver`, and skips `alert`
+because nothing failed this time:
+
+```console
+$ flowrunner resume 20261228-181156-8ad6ae -p simulate_outage=false
+[23:41:57] run                resuming cleanup_and_notify (20261228-181156-8ad6ae): 2 task(s) kept, 3 to run
+[23:41:57] deliver            started (attempt 1/1)
+[23:41:57] deliver            success in 0.07s
+[23:41:57] alert              skipped: no dependency failed (trigger: on_failure)
+[23:41:57] cleanup            started (attempt 1/1)
+[23:41:57] cleanup            success in 0.07s
+[23:41:57] run                finished: success (1 skipped, 4 success) in 0.15s
+Run 20261228-181156-8ad6ae: success (1 skipped, 4 success) in 0.15s
+```
+
 ### Schedule
 
 ```console
@@ -198,6 +251,14 @@ Scheduler stopped after 2 run(s), 0 failed.
 
 `--cron "*/15 9-17 * * 1-5"` uses a cron expression instead. A workflow can also
 carry its own `schedule:` block, in which case no option is needed.
+
+The workflow file is read again before every run. If it is invalid at that
+moment, the error is printed, the run counts as failed and the scheduler goes on.
+
+Cron times are local. On the day the clocks go forward, a time that does not
+exist runs shifted by the change (02:30 becomes 03:30). When they go back, an
+expression that names hours runs once, and one that covers every hour, such as
+`*/15 * * * *`, also runs during the repeated hour. Intervals count real time.
 
 ## Workflow reference
 
@@ -233,16 +294,22 @@ tasks:
     needs: [extract, compress]
     shell: [python, notify.py, --ok]  # a list is executed directly, without a shell
     when: params.rows > 0 and tasks.extract.output.count > 0
+
+  cleanup:
+    needs: [extract, compress]
+    trigger: always                   # all_success (default), always or on_failure
+    shell: rm -rf build/tmp
 ```
 
-Unknown keys are errors, so typos do not pass silently.
+Unknown and duplicate keys are errors, so typos do not pass silently.
 
 ### Python steps
 
 A Python step is a plain function. Its `args` are passed as keyword arguments.
 If it declares a parameter named `context`, it also receives a dictionary with
-`run_id`, `workflow`, `task`, `attempt`, `params`, `workflow_dir`, `state_dir`
-and `outputs` (the return values of its upstream tasks, direct and transitive).
+`run_id`, `workflow`, `task`, `attempt`, `params`, `workflow_dir`, `state_dir`,
+`outputs` (the return values of its upstream tasks, direct and transitive) and
+`statuses` (the state of the same tasks).
 
 ```python
 def clean_orders(context: dict) -> dict:
@@ -277,7 +344,8 @@ Supported: `and`, `or`, `not`, comparisons (`== != < <= > >=`, `in`, `not in`,
 `is`), attribute and index lookups, string/number/list literals and
 `true`/`false`/`null`. There are no function calls and no arithmetic. A lookup
 of a missing key gives `null`. A condition may only refer to tasks that are
-upstream of it, which `validate` checks.
+upstream of it, which `validate` checks. A computed id (`tasks[params.x]`)
+cannot be checked in advance and gives `null` if that task is not upstream.
 
 ### Task states
 
@@ -285,11 +353,39 @@ upstream of it, which `validate` checks.
 | --- | --- |
 | `success` | finished with exit code 0 |
 | `failed` | non-zero exit, timeout, or condition error, after all retries |
-| `skipped` | `when` evaluated to false; downstream tasks still run |
+| `skipped` | `when` evaluated to false, or an `on_failure` task had nothing to react to; downstream tasks still run |
 | `upstream_failed` | not run because a dependency failed |
 
 A run is `success` when every task is `success` or `skipped`. A failure only
 blocks the tasks that depend on it; unrelated branches continue.
+
+### Trigger rules
+
+`trigger` decides whether a task runs, given how the tasks in its `needs` ended:
+
+| Rule | Runs when | Otherwise |
+| --- | --- | --- |
+| `all_success` (default) | every dependency is `success` or `skipped` | `upstream_failed` |
+| `always` | the dependencies have ended, in any state | |
+| `on_failure` | at least one dependency is `failed` or `upstream_failed` | `skipped` |
+
+- **Direct dependencies count.** A failure further up still reaches an
+  `on_failure` task, because the tasks in between become `upstream_failed`. It
+  does not get past an `always` task that succeeded.
+- **A skipped dependency is not a failure.**
+- **Waiting.** `always` and `on_failure` tasks start only after everything
+  upstream has ended, including indirect dependencies on other branches.
+- **`when` comes second.** It is evaluated only if the trigger lets the task
+  run, and can narrow it down: `when: tasks.deploy.status == 'failed'`.
+- **The run status is not repaired.** A failed task makes the run `failed`,
+  even if every clean-up task succeeded. A failing clean-up task also makes it
+  `failed`.
+- **`needs` is required** with `always` and `on_failure`. To react to anything
+  in the workflow, list its final tasks.
+- **Resume** decides these tasks again whenever one of their dependencies is
+  decided again, even if they had succeeded, and repeats what depends on them.
+- **Ctrl+C** stops the run without starting clean-up tasks; they run when the
+  run is resumed.
 
 ## CLI
 
@@ -298,8 +394,17 @@ blocks the tasks that depend on it; unrelated branches continue.
 | `flowrunner validate FILE` | check a workflow, print the execution plan | 0 valid, 2 invalid |
 | `flowrunner run FILE [-p K=V] [--max-parallel N] [-q]` | run once | 0 success, 1 failed |
 | `flowrunner status [RUN_ID] [--json] [-n N]` | list runs or show one run | 0 |
-| `flowrunner resume RUN_ID [-p K=V]` | continue a failed run | 0 success, 1 failed |
+| `flowrunner logs RUN_ID [TASK] [--attempt N]` | print the output of every task, or of one | 0 |
+| `flowrunner resume RUN_ID [-p K=V]` | continue a failed run | 0 success, 1 failed, 2 if it is still being executed |
 | `flowrunner schedule FILE [--every 5m \| --cron EXPR] [--max-runs N]` | run repeatedly in the foreground | 0 if every run succeeded |
+
+Usage errors, unknown runs and unknown tasks exit with 2, an interrupted command
+(Ctrl+C, SIGTERM or SIGHUP) with 130.
+
+`logs` prints every attempt, each below a `--- attempt N ---` line. Attempts
+after a resume are counted from 1 again and marked `(resume 1)`. `--attempt N`
+prints only that attempt from the last time the task ran, which is how `status`
+counts them.
 
 `RUN_ID` may be abbreviated to any unique prefix. `--param` values are parsed as
 JSON when possible (`5`, `true`, `[1,2]`) and kept as strings otherwise.
@@ -312,6 +417,7 @@ State lives in `./.flowrunner` by default; change it with `--state-dir` or the
   flowrunner.db                 SQLite: runs and task states
   runs/<run-id>/events.jsonl    structured event log
   runs/<run-id>/<task>.log      stdout and stderr of every attempt
+  runs/<run-id>/run.lock        empty; locked while the run is being executed
 ```
 
 An event looks like this (one JSON object per line):
@@ -355,7 +461,8 @@ workflow.yml
 | `executor.py` | runs one attempt as a subprocess, enforces the timeout |
 | `pyrunner.py` | child-process entry point that imports and calls a Python step |
 | `store.py` | SQLite schema and thread-safe access; resume bookkeeping |
-| `logs.py` | JSON-lines event log with a console mirror |
+| `logs.py` | JSON-lines event log with a console mirror; layout of the task logs |
+| `locks.py` | per-run lock (`flock` / `msvcrt.locking`) |
 | `schedule.py` | interval and cron triggers, foreground scheduler loop |
 | `cli.py` | argument parsing and output formatting |
 
@@ -369,6 +476,9 @@ Design decisions worth knowing:
 - **Every state change is committed immediately.** If the engine itself is
   killed, the database still describes what had finished, and `resume` treats
   tasks left in `running` as not done.
+- **The operating system holds the run lock.** `run` and `resume` lock an open
+  file, so the lock disappears with the process, however it ends. There is no
+  process id or time stamp that could be stale.
 - **Resume re-reads the workflow file.** Fixing a step or the YAML and then
   resuming is the intended workflow; a `workflow_changed` warning is logged
   when the file differs from the one the run started with.
@@ -380,15 +490,15 @@ pip install -e ".[dev]"
 python -m pytest
 ```
 
-The suite has 124 tests and needs no network access. The engine and CLI tests
-start real child processes, so the run takes about a minute on the Windows
-machine it was developed on; the pure-logic tests (graph, conditions, loader,
-schedule, store) take a few seconds.
+The suite has 197 tests and needs no network access. Most engine, CLI, log and
+trigger tests start real child processes; `test_processes.py` runs competing,
+killed and interrupted `flowrunner` processes. The signal, closed-pipe and
+daylight-saving tests need POSIX and are skipped on Windows.
 
-Last local result (Windows 11, Python 3.14.6):
+Last local result (Linux, Python 3.14.9):
 
 ```
-124 passed in 66.87s (0:01:06)
+197 passed in 19.49s
 ```
 
 A GitHub Actions workflow (`.github/workflows/tests.yml`) runs the same command
@@ -404,21 +514,27 @@ on Ubuntu and Windows with Python 3.11 and 3.14 on every push.
   of millisecond-sized steps.
 - **Outputs travel as JSON** through a file and the SQLite database. Pass paths
   to large data rather than the data itself.
-- **No locking between invocations.** Resuming a run that is still being
-  executed by another process, or resuming the same run twice at once, is not
-  prevented.
-- **Fixed trigger rule.** A task runs when all its dependencies succeeded or
-  were skipped. There is no "run on failure" or "always run" rule, so a
-  clean-up or alert step after a failure has to live outside the workflow.
+- **The lock covers engines, not orphans.** If flowrunner itself is killed
+  outright (`kill -9`), the lock is released at once, but tasks it had started
+  may keep running. Check for them before resuming. The lock also relies on
+  working file locks, which some network file systems do not provide.
+- **Clean-up and resume.** A resume keeps successful tasks. If a clean-up task
+  removes something an earlier, successful task created, that task is not
+  repeated. Let the clean-up remove only what the repeated tasks create, or
+  start a new run.
+- **Attempt headers are plain text.** A task that prints a line looking exactly
+  like `--- attempt 1 ---` confuses `logs --attempt`; `logs` without it still
+  prints everything.
+- **Task ids that differ only in case** (`build`, `Build`) share files on
+  case-insensitive file systems (Windows, macOS by default). Avoid them there.
 - **Cron support is basic**: numbers, `*`, lists, ranges and steps. No month or
   weekday names, no `@daily` shortcuts, local time only, and no catch-up for
   runs missed while the scheduler was not running.
 - **Timeouts are per attempt** and are checked about ten times a second.
-- **Platform coverage.** Everything above was run on Windows 11 with
-  Python 3.14. The POSIX code path for killing a process group (used on timeout
-  and Ctrl+C) and the CI matrix have not been exercised locally.
-- **Ctrl+C handling** (stop running tasks, mark the run failed so it can be
-  resumed) is implemented but not covered by an automated test.
+- **Platform coverage.** The current test suite was run locally on Linux with
+  Python 3.11 and 3.14. The Windows half of the run lock has only been
+  type-checked there, and Ctrl+C has no automated test on Windows. macOS has
+  not been tested.
 - **Shell strings are passed to the platform shell as written.** Do not build
   them from untrusted input; prefer the list form or a Python step.
 
@@ -426,10 +542,7 @@ on Ubuntu and Windows with Python 3.11 and 3.14 on every push.
 
 Ideas, in rough order of usefulness; none of them is implemented:
 
-- Trigger rules (`always`, `on_failure`) for clean-up and notification tasks.
-- A `flowrunner logs RUN_ID [TASK]` command.
 - Matrix / fan-out tasks generated from a list.
-- A lock so that two processes cannot work on the same run.
 - Jitter for retry delays and a run-level timeout.
 - Pruning of old runs and log files.
 - An optional read-only HTML status page generated from the SQLite file.
