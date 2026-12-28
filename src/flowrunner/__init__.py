@@ -1,0 +1,50 @@
+"""flowrunner: a lightweight YAML workflow automation engine.
+
+The public API is intentionally small:
+
+* :func:`flowrunner.loader.load_workflow` parses and validates a workflow file.
+* :class:`flowrunner.engine.Engine` runs or resumes a workflow.
+* :class:`flowrunner.store.Store` persists run state in SQLite.
+
+The names below are imported lazily (PEP 562). Every Python step starts a
+child interpreter that imports this package, and it should not pay for loading
+the YAML parser and the scheduler just to call one function.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+__version__ = "0.1.0"
+
+_EXPORTS = {
+    "Engine": "flowrunner.engine",
+    "RunSummary": "flowrunner.engine",
+    "FlowrunnerError": "flowrunner.errors",
+    "WorkflowError": "flowrunner.errors",
+    "load_workflow": "flowrunner.loader",
+    "parse_workflow": "flowrunner.loader",
+    "Status": "flowrunner.models",
+    "Task": "flowrunner.models",
+    "Workflow": "flowrunner.models",
+    "Store": "flowrunner.store",
+}
+
+__all__ = ["__version__", *sorted(_EXPORTS)]
+
+if TYPE_CHECKING:  # pragma: no cover - for type checkers and IDEs only
+    from flowrunner.engine import Engine, RunSummary
+    from flowrunner.errors import FlowrunnerError, WorkflowError
+    from flowrunner.loader import load_workflow, parse_workflow
+    from flowrunner.models import Status, Task, Workflow
+    from flowrunner.store import Store
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve the public names on first access."""
+    if name in _EXPORTS:
+        value = getattr(importlib.import_module(_EXPORTS[name]), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
