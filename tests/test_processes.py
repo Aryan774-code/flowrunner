@@ -185,3 +185,177 @@ def test_timeout_kills_processes_started_by_the_task(project: Project) -> None:
     assert summary.tasks == {"tree": Status.FAILED}
     grandchild = int((project.root / "pid").read_text())
     wait_for(lambda: not is_running(grandchild), "the grandchild to be killed")
+
+
+def test_status_shows_a_killed_run_as_interrupted(held: Project) -> None:
+    holder, run_id = start_holding(held)
+    try:
+        running = cli(held, "status", run_id)
+        out, err = running.communicate(timeout=60)
+        assert running.returncode == 0, out + err
+        assert "status=running" in out  # the runner holds the lock
+    finally:
+        holder.kill()  # SIGKILL / TerminateProcess: nothing is recorded
+        holder.communicate(timeout=60)
+        (held.root / "release").write_text("x")
+    wait_for((held.root / "finished").exists, "the orphaned task")
+
+    for arguments in (("status", run_id), ("status",)):
+        status = cli(held, *arguments)
+        out, err = status.communicate(timeout=60)
+        assert status.returncode == 0, out + err
+        assert "interrupted" in out and "running" not in out, out
+    assert held.store.get_run(run_id).status == Status.RUNNING  # only the display changed
+
+    assert held.engine().resume(run_id).ok
+    after = cli(held, "status", run_id)
+    out, _ = after.communicate(timeout=60)
+    assert "status=success" in out
+
+
+# A process that reports SIGTERM in a file. `ready` appears once the handler is installed.
+TERM_AWARE = '''
+import signal, sys, time
+from pathlib import Path
+
+name = sys.argv[1]
+mode = sys.argv[2]
+
+def on_term(signum, frame):
+    Path(name + ".term").write_text("asked to stop")
+    if mode == "obey":
+        sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+Path(name + ".pid").write_text(str(__import__("os").getpid()))
+Path(name + ".ready").write_text("x")
+deadline = time.monotonic() + 120
+while time.monotonic() < deadline:
+    time.sleep(0.02)
+'''
+
+
+@pytest.fixture
+def term_aware(project: Project) -> Project:
+    (project.root / "term_aware.py").write_text(TERM_AWARE, encoding="utf-8")
+    return project
+
+
+@posix_only
+def test_a_timed_out_task_is_asked_to_stop_before_it_is_killed(term_aware: Project) -> None:
+    started = time.monotonic()
+    summary = term_aware.run(
+        f"""
+        tasks:
+          polite:
+            shell: ["{sys.executable}", term_aware.py, polite, obey]
+            timeout: 5
+            grace_period: 60
+        """
+    )
+    assert summary.tasks == {"polite": Status.FAILED}
+    assert term_aware.tasks(summary.run_id)["polite"].error == "timed out after 5s"
+    assert (term_aware.root / "polite.term").read_text() == "asked to stop"
+    assert time.monotonic() - started < 30  # it left on SIGTERM; nobody waited for the grace period
+    assert not is_running(int((term_aware.root / "polite.pid").read_text()))
+
+
+@posix_only
+def test_a_task_that_ignores_sigterm_is_killed_after_the_grace_period(term_aware: Project) -> None:
+    summary = term_aware.run(
+        f"""
+        tasks:
+          stubborn:
+            shell: ["{sys.executable}", term_aware.py, stubborn, ignore]
+            timeout: 5
+            grace_period: 0.5
+        """
+    )
+    assert summary.tasks == {"stubborn": Status.FAILED}
+    assert (term_aware.root / "stubborn.term").exists()  # it was asked first
+    assert not is_running(int((term_aware.root / "stubborn.pid").read_text()))  # reaped by the engine
+    assert 5.4 <= term_aware.tasks(summary.run_id)["stubborn"].duration < 30
+
+
+@posix_only
+def test_grace_period_zero_kills_at_once(term_aware: Project) -> None:
+    summary = term_aware.run(
+        f"""
+        tasks:
+          now:
+            shell: ["{sys.executable}", term_aware.py, now, ignore]
+            timeout: 2
+            grace_period: 0
+        """
+    )
+    assert summary.tasks == {"now": Status.FAILED}
+    assert not is_running(int((term_aware.root / "now.pid").read_text()))
+    assert term_aware.tasks(summary.run_id)["now"].duration < 20
+
+
+@posix_only
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_background_processes_are_stopped_after_every_attempt(term_aware: Project, outcome: str) -> None:
+    # The step returns at once and leaves a process behind, as `server &` would.
+    last = "true" if outcome == "success" else "false"
+    term_aware.write(
+        f"""
+        tasks:
+          leaky:
+            shell: '"{sys.executable}" term_aware.py orphan obey & while [ ! -f orphan.ready ]; do sleep 0.05; done; {last}'
+            grace_period: 30
+        """
+    )
+    started = time.monotonic()
+    summary = term_aware.run((term_aware.root / "workflow.yml").read_text(encoding="utf-8"))
+    assert summary.tasks == {"leaky": Status.SUCCESS if outcome == "success" else Status.FAILED}
+    # No waiting here: the group is gone by the time the attempt is recorded.
+    assert (term_aware.root / "orphan.term").read_text() == "asked to stop"
+    assert time.monotonic() - started < 25
+    if outcome == "failure":
+        assert term_aware.tasks(summary.run_id)["leaky"].error.startswith("exit code 1")
+
+
+@posix_only
+def test_background_processes_that_ignore_sigterm_are_killed(term_aware: Project) -> None:
+    term_aware.write(
+        f"""
+        tasks:
+          leaky:
+            shell: '"{sys.executable}" term_aware.py orphan ignore & while [ ! -f orphan.ready ]; do sleep 0.05; done'
+            grace_period: 0.3
+        """
+    )
+    summary = term_aware.run((term_aware.root / "workflow.yml").read_text(encoding="utf-8"))
+    assert summary.ok
+    orphan = int((term_aware.root / "orphan.pid").read_text())
+    wait_for(lambda: not is_alive(orphan), "the background process to be killed")
+
+
+def is_alive(pid: int) -> bool:
+    """Like ``is_running``, but a zombie that nobody has collected yet does not count."""
+    if not is_running(pid):
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():  # Linux
+        return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return bool(result.stdout.strip()) and not result.stdout.strip().startswith("Z")
+
+
+@posix_only
+def test_ctrl_c_gives_tasks_the_grace_period(term_aware: Project) -> None:
+    term_aware.write(
+        f"""
+        tasks:
+          polite:
+            shell: ["{sys.executable}", term_aware.py, polite, obey]
+            grace_period: 60
+        """
+    )
+    runner = cli(term_aware, "run", "workflow.yml")
+    wait_for((term_aware.root / "polite.ready").exists, "the task")
+    runner.send_signal(signal.SIGINT)
+    out, err = runner.communicate(timeout=60)
+    assert runner.returncode == 130, out + err
+    assert (term_aware.root / "polite.term").read_text() == "asked to stop"

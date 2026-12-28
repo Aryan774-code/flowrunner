@@ -173,3 +173,142 @@ def test_unusable_state_is_reported_without_a_traceback(tmp_path: Path, capsys: 
     assert "file is not a database" in capsys.readouterr().err
     assert run_cli("run", EXAMPLES / "etl_pipeline.yml", "--state-dir", tmp_path / "flowrunner.db") == 2
     assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_python_dash_m_reports_the_version() -> None:
+    import subprocess
+    import sys
+
+    import flowrunner
+
+    result = subprocess.run([sys.executable, "-m", "flowrunner", "--version"], capture_output=True, text=True,
+                            check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"flowrunner {flowrunner.__version__}"
+
+
+def test_version_matches_the_installed_metadata() -> None:
+    from importlib import metadata
+
+    import flowrunner
+
+    assert metadata.version("flowrunner") == flowrunner.__version__
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("schedule", "w.yml", "--every", "1s", "--max-runs", "0"),
+        ("schedule", "w.yml", "--every", "1s", "--max-runs", "-2"),
+        ("schedule", "w.yml", "--every", "1s", "--max-runs", "many"),
+        ("status", "-n", "-1"),
+        ("status", "-n", "0"),
+        ("run", "w.yml", "--max-parallel", "0"),
+        ("logs", "some-run", "task", "--attempt", "0"),
+        ("prune",),
+        ("prune", "--keep", "-1"),
+        ("prune", "--keep", "1", "--older-than", "1d"),
+        ("prune", "--older-than", "soon"),
+        ("prune", "--older-than", "0s"),
+    ],
+)
+def test_impossible_counts_are_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                            argv: tuple[str, ...]) -> None:
+    workflow = tmp_path / "w.yml"
+    workflow.write_text("tasks:\n  a: {shell: [python, --version]}\n", encoding="utf-8")
+    arguments = [str(workflow) if argument == "w.yml" else argument for argument in argv]
+    with pytest.raises(SystemExit) as info:
+        main([*arguments, "--state-dir", str(tmp_path / "state")])
+    assert info.value.code == 2
+    assert "error" in capsys.readouterr().err
+    assert not (tmp_path / "state").exists()  # nothing was started
+
+
+def test_schedule_survives_a_tick_that_raises(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    from flowrunner.engine import Engine
+
+    (tmp_path / "steps.py").write_text("def ping():\n    return 'pong'\n", encoding="utf-8")
+    workflow = tmp_path / "tick.yml"
+    workflow.write_text("name: tick\ntasks:\n  ping: {python: 'steps:ping'}\n", encoding="utf-8")
+    real_run = Engine.run
+    failures = iter([sqlite3.OperationalError("database is locked"), OSError(28, "No space left on device"),
+                     FlowrunnerError("state directory is gone"), RuntimeError("a bug")])
+
+    def flaky_run(self: Engine, *args: object, **kwargs: object) -> object:
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        return real_run(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Engine, "run", flaky_run)
+    code = run_cli("schedule", workflow, "--every", "0.05s", "--max-runs", "6", "-q", "--state-dir", tmp_path / "state")
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert "error: run failed: OperationalError: database is locked" in captured.err
+    assert "error: run failed: OSError: [Errno 28] No space left on device" in captured.err
+    assert "error: run failed: state directory is gone" in captured.err
+    assert "error: run failed: RuntimeError: a bug" in captured.err
+    assert "Traceback" not in captured.err
+    assert len(RUN_ID.findall(captured.out)) == 2  # the two ticks after the failures ran normally
+    assert "Scheduler stopped after 6 run(s), 4 failed." in captured.out
+
+
+def test_schedule_refuses_bad_parameter_names_before_the_first_tick(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workflow = tmp_path / "w.yml"
+    workflow.write_text("params: {date: x}\ntasks:\n  a: {shell: [python, --version]}\n", encoding="utf-8")
+    code = run_cli("schedule", workflow, "--every", "1s", "-p", "DATE=y", "--state-dir", tmp_path / "state")
+    assert code == 2
+    assert "collide" in capsys.readouterr().err
+
+
+def test_status_shows_a_run_without_a_runner_as_interrupted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from flowrunner.loader import parse_workflow
+    from flowrunner.locks import RunLock
+    from flowrunner.store import Store
+
+    state = tmp_path / "state"
+    workflow = parse_workflow({"name": "demo", "tasks": {"a": {"shell": "echo"}, "b": {"shell": "echo", "needs": "a"}}})
+    with Store(state / "flowrunner.db") as store:
+        for run_id in ("run-dead", "run-live", "run-never-started"):
+            store.create_run(run_id, workflow, {})
+            (state / "runs" / run_id).mkdir(parents=True)
+        for run_id in ("run-dead", "run-live"):
+            (state / "runs" / run_id / "run.lock").touch()
+            store.update_run(run_id, status="running")
+            store.update_task(run_id, "a", status="running", attempts=1)
+
+    with RunLock(state / "runs" / "run-live" / "run.lock", "run-live"):  # somebody is executing this one
+        assert run_cli("status", "--state-dir", state) == 0
+        listing = capsys.readouterr().out
+        assert re.search(r"run-dead\s+demo\s+interrupted\s", listing)
+        assert re.search(r"run-live\s+demo\s+running\s", listing)
+        assert re.search(r"run-never-started\s+demo\s+interrupted\s", listing)
+
+        assert run_cli("status", "run-dead", "--state-dir", state) == 0
+        detail = capsys.readouterr().out
+        assert "status=interrupted" in detail
+        assert "flowrunner resume run-dead" in detail
+        assert re.search(r"^a\s+interrupted\s", detail, re.MULTILINE)
+        assert re.search(r"^b\s+pending\s", detail, re.MULTILINE)
+
+        assert run_cli("status", "run-live", "--state-dir", state) == 0
+        live = capsys.readouterr().out
+        assert "status=running" in live and "interrupted" not in live
+
+        assert run_cli("status", "--json", "--state-dir", state) == 0
+        by_id = {run["id"]: run for run in json.loads(capsys.readouterr().out)}
+        assert by_id["run-dead"]["status"] == "interrupted"
+        assert by_id["run-dead"]["tasks"][0]["status"] == "interrupted"
+        assert by_id["run-live"]["status"] == "running"
+        assert by_id["run-live"]["tasks"][0]["status"] == "running"
+
+    # The lock was only probed: the database still holds what the runner wrote last.
+    with Store(state / "flowrunner.db") as store:
+        assert store.get_run("run-dead").status == "running"
+    assert not (state / "runs" / "run-never-started" / "run.lock").exists()

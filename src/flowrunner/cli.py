@@ -1,4 +1,4 @@
-"""Command-line interface: ``flowrunner validate | run | status | logs | resume | schedule``."""
+"""Command-line interface: ``flowrunner validate | run | status | logs | resume | schedule | prune``."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import sys
@@ -13,24 +14,28 @@ import threading
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from flowrunner import __version__
 from flowrunner.dag import execution_levels
 from flowrunner.engine import DEFAULT_MAX_PARALLEL, Engine, RunSummary
-from flowrunner.errors import FlowrunnerError, WorkflowError
+from flowrunner.errors import FlowrunnerError, RunLockedError, WorkflowError
 from flowrunner.loader import load_workflow
+from flowrunner.locks import RunLock, is_locked
 from flowrunner.logs import attempt_sections, read_log, task_log_path
-from flowrunner.models import Status
-from flowrunner.schedule import Scheduler, make_trigger
+from flowrunner.models import Status, param_name_problems
+from flowrunner.schedule import Scheduler, make_trigger, parse_interval
 from flowrunner.store import RunRecord, Store, TaskRecord
 
 EXIT_OK = 0
 EXIT_RUN_FAILED = 1
 EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
+
+#: Shown by ``status`` for a run the database calls running while nobody executes it.
+INTERRUPTED = "interrupted"
 
 
 def _state_dir(args: argparse.Namespace) -> Path:
@@ -55,8 +60,11 @@ def parse_params(pairs: Sequence[str] | None) -> dict[str, Any]:
             raise FlowrunnerError(f"invalid --param {pair!r}: expected KEY=VALUE")
         try:
             params[key] = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             params[key] = raw
+    problems = param_name_problems(params)
+    if problems:
+        raise FlowrunnerError("invalid --param: " + "; ".join(problems))
     return params
 
 
@@ -157,13 +165,26 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return EXIT_OK if summary.ok else EXIT_RUN_FAILED
 
 
-def _run_as_dict(store: Store, run: RunRecord) -> dict[str, Any]:
+def _is_interrupted(state_dir: Path, run: RunRecord) -> bool:
+    """Tell whether a run that looks unfinished has lost its runner.
+
+    A runner that is killed outright cannot record that. The run lock goes
+    away with the process, though, so "unfinished and not locked" means that
+    nobody is working on the run any more.
+    """
+    if run.status not in (Status.RUNNING, Status.PENDING):
+        return False
+    return not is_locked(state_dir / "runs" / run.id / "run.lock")
+
+
+def _run_as_dict(store: Store, run: RunRecord, state_dir: Path) -> dict[str, Any]:
     tasks = store.get_tasks(run.id)
+    interrupted = _is_interrupted(state_dir, run)
     return {
         "id": run.id,
         "workflow": run.workflow_name,
         "workflow_path": run.workflow_path,
-        "status": run.status,
+        "status": INTERRUPTED if interrupted else run.status,
         "params": run.params,
         "created_at": run.created_at,
         "started_at": run.started_at,
@@ -172,7 +193,7 @@ def _run_as_dict(store: Store, run: RunRecord) -> dict[str, Any]:
         "tasks": [
             {
                 "id": task.task_id,
-                "status": task.status,
+                "status": INTERRUPTED if interrupted and task.status == Status.RUNNING else task.status,
                 "attempts": task.attempts,
                 "exit_code": task.exit_code,
                 "duration": task.duration,
@@ -196,12 +217,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     with _open_store(args) as store:
         if args.run_id:
             run = store.get_run(args.run_id)
-            detail = _run_as_dict(store, run)
+            detail = _run_as_dict(store, run, state_dir)
             if args.json:
                 print(json.dumps(detail, indent=2))
                 return EXIT_OK
-            print(f"Run {run.id}  workflow={run.workflow_name}  status={run.status}  resumes={run.resumes}")
+            print(f"Run {run.id}  workflow={run.workflow_name}  status={detail['status']}  resumes={run.resumes}")
             print(f"  created {_short_time(run.created_at)} UTC, finished {_short_time(run.finished_at)} UTC")
+            if detail["status"] == INTERRUPTED:
+                print(f"  the process that executed this run is gone; continue with: flowrunner resume {run.id}")
             if run.params:
                 print(f"  params: {json.dumps(run.params)}")
             print(f"  logs: {state_dir / 'runs' / run.id}")
@@ -221,7 +244,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
         runs = store.list_runs(args.limit)
         if args.json:
-            print(json.dumps([_run_as_dict(store, run) for run in runs], indent=2))
+            print(json.dumps([_run_as_dict(store, run, state_dir) for run in runs], indent=2))
             return EXIT_OK
         if not runs:
             print(f"No runs recorded in {state_dir}.")
@@ -233,7 +256,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             rows.append([
                 run.id,
                 run.workflow_name,
-                run.status,
+                INTERRUPTED if _is_interrupted(state_dir, run) else run.status,
                 _short_time(run.created_at),
                 f"{done}/{sum(counts.values())} done, {counts[Status.FAILED]} failed",
             ])
@@ -300,6 +323,9 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     else:
         raise FlowrunnerError("no schedule given: use --every / --cron or add a 'schedule' block to the workflow")
     params = parse_params(args.param)
+    problems = param_name_problems({**workflow.params, **params})
+    if problems:
+        raise FlowrunnerError("; ".join(problems))
     failures = 0
 
     with _open_store(args) as store:
@@ -315,7 +341,18 @@ def cmd_schedule(args: argparse.Namespace) -> int:
                 print(f"error: run not started: {exc}", file=sys.stderr, flush=True)
                 failures += 1
                 return
-            summary = engine.run(current, params)
+            # One bad tick (a full disk, a locked database, a bug) must not end a
+            # scheduler that is meant to run for months. Ctrl+C is not an Exception.
+            try:
+                summary = engine.run(current, params)
+            except FlowrunnerError as exc:
+                print(f"error: run failed: {exc}", file=sys.stderr, flush=True)
+                failures += 1
+                return
+            except Exception as exc:
+                print(f"error: run failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                failures += 1
+                return
             _print_summary(summary)
             failures += 0 if summary.ok else 1
 
@@ -328,7 +365,106 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     return EXIT_OK if failures == 0 else EXIT_RUN_FAILED
 
 
+def _removable_run_dir(state_dir: Path, run_id: str) -> Path | None:
+    """Return the directory of a run, or None if the id is not a plain directory name."""
+    if not run_id or run_id in (".", "..") or any(mark in run_id for mark in ("/", "\\", "\0", ":")):
+        return None
+    return state_dir / "runs" / run_id
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    """Delete old runs: their rows in the database and their log directories."""
+    state_dir = _state_dir(args)
+    if not (state_dir / "flowrunner.db").exists():
+        print(f"No runs recorded in {state_dir}.")
+        return EXIT_OK
+    cutoff = None
+    if args.older_than is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=parse_interval(args.older_than))
+
+    removed: list[str] = []
+    skipped: list[str] = []
+    problems: list[str] = []
+    with _open_store(args) as store:
+        runs = store.list_runs(limit=None)  # newest first
+        if cutoff is None:
+            candidates = runs[args.keep:]
+        else:
+            candidates = [run for run in runs if datetime.fromisoformat(run.created_at) < cutoff]
+        for run in candidates:
+            run_dir = _removable_run_dir(state_dir, run.id)
+            lock_path = run_dir / "run.lock" if run_dir is not None else None
+            if args.dry_run:
+                (skipped if lock_path is not None and is_locked(lock_path) else removed).append(run.id)
+                continue
+            # Hold the run lock while the rows go, so that a run that is being
+            # executed, or resumed at this moment, is never pulled away.
+            lock = RunLock(lock_path, run.id) if lock_path is not None and lock_path.exists() else None
+            try:
+                if lock is not None:
+                    lock.acquire()
+            except RunLockedError:
+                skipped.append(run.id)
+                continue
+            try:
+                store.delete_run(run.id)
+            finally:
+                if lock is not None:
+                    lock.release()  # Windows cannot delete a file that is open
+            removed.append(run.id)
+            if run_dir is None:
+                continue
+            try:
+                if run_dir.is_symlink():
+                    run_dir.unlink()  # remove the link, never what it points to
+                elif run_dir.exists():
+                    shutil.rmtree(run_dir)
+            except OSError as exc:
+                problems.append(f"{run_dir}: {exc.strerror or exc}")
+
+    verb = "Would remove" if args.dry_run else "Removed"
+    print(f"{verb} {len(removed)} run(s); {len(runs) - len(removed)} kept.")
+    for run_id in removed:
+        print(f"  {run_id}")
+    if skipped:
+        print(f"Skipped {len(skipped)} run(s) that are being executed: {', '.join(skipped)}")
+    for problem in problems:
+        print(f"warning: could not remove {problem}", file=sys.stderr)
+    return EXIT_OK
+
+
 # -- argument parsing -------------------------------------------------------
+
+
+def _positive_int(text: str) -> int:
+    """argparse type: a whole number from 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number, got {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
+def _non_negative_int(text: str) -> int:
+    """argparse type: a whole number from 0."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number, got {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must not be negative, got {value}")
+    return value
+
+
+def _age(text: str) -> str:
+    """argparse type: an age such as ``30d`` or ``12h``."""
+    try:
+        parse_interval(text)
+    except FlowrunnerError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    return text
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -340,7 +476,8 @@ def build_parser() -> argparse.ArgumentParser:
     execution = argparse.ArgumentParser(add_help=False)
     execution.add_argument("-p", "--param", action="append", metavar="KEY=VALUE",
                            help="set a run parameter (repeatable; values are parsed as JSON when possible)")
-    execution.add_argument("--max-parallel", type=int, metavar="N", help="maximum number of tasks running at once")
+    execution.add_argument("--max-parallel", type=_positive_int, metavar="N",
+                           help="maximum number of tasks running at once")
     execution.add_argument("-q", "--quiet", action="store_true", help="do not print per-task progress")
 
     parser = argparse.ArgumentParser(prog="flowrunner", description="A lightweight YAML workflow automation engine.")
@@ -357,14 +494,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", parents=[common], help="list recent runs or show one run")
     status.add_argument("run_id", nargs="?", help="run id (or unique prefix) to show in detail")
-    status.add_argument("-n", "--limit", type=int, default=20, help="number of runs to list (default: 20)")
+    status.add_argument("-n", "--limit", type=_positive_int, default=20, metavar="N",
+                        help="number of runs to list (default: 20)")
     status.add_argument("--json", action="store_true", help="print machine-readable JSON")
     status.set_defaults(handler=cmd_status)
 
     logs = commands.add_parser("logs", parents=[common], help="print the stored output of a run's tasks")
     logs.add_argument("run_id", help="run id (or unique prefix)")
     logs.add_argument("task", nargs="?", metavar="TASK", help="only this task (default: every task of the run)")
-    logs.add_argument("--attempt", type=int, metavar="N",
+    logs.add_argument("--attempt", type=_positive_int, metavar="N",
                       help="only attempt N, counted since the task was last run or resumed (default: all attempts)")
     logs.set_defaults(handler=cmd_logs)
 
@@ -379,8 +517,18 @@ def build_parser() -> argparse.ArgumentParser:
     timing = schedule.add_mutually_exclusive_group()
     timing.add_argument("--every", metavar="INTERVAL", help="interval such as 30s, 5m or 1h30m")
     timing.add_argument("--cron", metavar="EXPR", help="five-field cron expression, e.g. '*/15 * * * *'")
-    schedule.add_argument("--max-runs", type=int, metavar="N", help="stop after N runs (default: run until interrupted)")
+    schedule.add_argument("--max-runs", type=_positive_int, metavar="N",
+                          help="stop after N runs (default: run until interrupted)")
     schedule.set_defaults(handler=cmd_schedule)
+
+    prune = commands.add_parser("prune", parents=[common],
+                                help="delete old runs and their logs; runs that are being executed are kept")
+    which = prune.add_mutually_exclusive_group(required=True)
+    which.add_argument("--keep", type=_non_negative_int, metavar="N", help="keep the N newest runs, delete the rest")
+    which.add_argument("--older-than", type=_age, metavar="AGE",
+                       help="delete runs created more than AGE ago, e.g. 30d, 12h or 1d12h")
+    prune.add_argument("--dry-run", action="store_true", help="only list what would be deleted")
+    prune.set_defaults(handler=cmd_prune)
     return parser
 
 

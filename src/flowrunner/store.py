@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS task_runs (
 CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at);
 """
 
+#: Stored as SQLite's ``user_version``. Raise it when the tables change.
+SCHEMA_VERSION = 1
+#: How long a statement waits for another process that is writing.
+BUSY_TIMEOUT_SECONDS = 30.0
+
 _RUN_COLUMNS = {"status", "params", "started_at", "finished_at", "resumes", "workflow_hash", "workflow_path"}
 _TASK_COLUMNS = {"status", "attempts", "exit_code", "error", "output", "started_at", "finished_at", "duration"}
 
@@ -123,12 +128,25 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None,
+                                     timeout=BUSY_TIMEOUT_SECONDS)
         self._conn.row_factory = sqlite3.Row
         try:
+            self._conn.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
             self._conn.execute("PRAGMA foreign_keys = ON")
+            version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > SCHEMA_VERSION:
+                raise FlowrunnerError(
+                    f"state database {self.path} was written by a newer flowrunner"
+                    f" (schema {version}, this version reads up to {SCHEMA_VERSION}); upgrade flowrunner"
+                )
+            # WAL lets `status` read while a run writes. Where it is not available
+            # (some network file systems) SQLite keeps the previous mode.
+            self.journal_mode = str(self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
             self._conn.executescript(_SCHEMA)
-        except sqlite3.Error:  # e.g. the file is not a database
+            if version < SCHEMA_VERSION:  # new, or created before versions were stored
+                self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        except BaseException:  # e.g. the file is not a database
             self._conn.close()
             raise
 
@@ -190,13 +208,18 @@ class Store:
             raise RunNotFoundError(f"no run found with id '{run_id}'")
         return _run_from_row(row)
 
-    def list_runs(self, limit: int = 20) -> list[RunRecord]:
-        """Return the most recent runs, newest first."""
+    def list_runs(self, limit: int | None = 20) -> list[RunRecord]:
+        """Return the most recent runs, newest first (all of them with ``limit=None``)."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM runs ORDER BY created_at DESC, id DESC LIMIT ?", (limit,)
+                "SELECT * FROM runs ORDER BY created_at DESC, id DESC LIMIT ?", (-1 if limit is None else limit,)
             ).fetchall()
         return [_run_from_row(row) for row in rows]
+
+    def delete_run(self, run_id: str) -> None:
+        """Remove a run and, through the foreign key, its task rows."""
+        with self._lock:
+            self._conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
 
     def update_run(self, run_id: str, **fields: Any) -> None:
         """Update columns of a run. ``params`` is JSON-encoded automatically."""

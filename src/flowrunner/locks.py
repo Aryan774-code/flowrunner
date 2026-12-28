@@ -90,3 +90,25 @@ class RunLock:
 
     def __exit__(self, *exc_info: object) -> None:
         self.release()
+
+
+def is_locked(path: Path) -> bool:
+    """Return True when some process holds the run lock at ``path`` right now.
+
+    Used to tell a run that is being executed from one whose runner died and
+    left ``running`` behind in the database. Nothing is created, and a file
+    that cannot be opened counts as not locked.
+    """
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        try:
+            _lock(fd)
+        except OSError as exc:
+            return exc.errno in _HELD
+        _unlock(fd)
+        return False
+    finally:
+        os.close(fd)
