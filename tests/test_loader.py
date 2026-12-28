@@ -252,3 +252,29 @@ def test_schedule_that_never_fires_is_rejected() -> None:
 def test_retry_delay_overflow_is_capped() -> None:
     assert RetryPolicy(retries=5000, max_delay=5.0).delay_before(5000) == 5.0
     assert RetryPolicy(retries=5000, delay=0.0).delay_before(5000) == 0.0
+
+
+@pytest.mark.parametrize("key", ["retry_delay", "retry_backoff", "retry_max_delay", "timeout", "grace_period"])
+@pytest.mark.parametrize("value", [".inf", "-.inf", ".nan"])
+def test_numbers_must_be_finite(tmp_path: Path, key: str, value: str) -> None:
+    path = tmp_path / "w.yml"
+    path.write_text(f"tasks:\n  a:\n    shell: echo\n    {key}: {value}\n", encoding="utf-8")
+    with pytest.raises(WorkflowError, match=f"'{key}' must be a number"):
+        load_workflow(path)
+
+
+@pytest.mark.parametrize("schedule", ['{cron: "*/61 * * * *"}', '{cron: "0 */24 * * *"}', '{every: "1_0"}',
+                                      '{every: "1e3"}', "{every: .inf}", "{every: .nan}"])
+def test_out_of_range_schedules_are_rejected(tmp_path: Path, schedule: str) -> None:
+    path = tmp_path / "w.yml"
+    path.write_text(f"schedule: {schedule}\ntasks:\n  a: {{shell: echo}}\n", encoding="utf-8")
+    with pytest.raises(WorkflowError, match="schedule: "):
+        load_workflow(path)
+
+
+def test_grace_period_is_read_from_the_workflow() -> None:
+    tasks = parse_workflow({"tasks": {"a": {"shell": "echo", "grace_period": 0}, "b": {"shell": "echo"}}}).tasks
+    assert tasks["a"].grace_period == 0.0
+    assert tasks["b"].grace_period is None
+    with pytest.raises(WorkflowError, match="'grace_period' must be a number >= 0"):
+        parse_workflow({"tasks": {"a": {"shell": "echo", "grace_period": -1}}})

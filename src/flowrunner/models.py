@@ -2,9 +2,43 @@
 
 from __future__ import annotations
 
+import random
+import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+#: Prefix of the environment variables that carry run parameters.
+PARAM_ENV_PREFIX = "FLOWRUNNER_PARAM_"
+_PARAM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def param_env_name(name: str) -> str:
+    """Return the environment variable a parameter is exported as."""
+    return PARAM_ENV_PREFIX + name.upper()
+
+
+def param_name_problems(names: Iterable[str]) -> list[str]:
+    """Explain what is wrong with a set of parameter names, if anything.
+
+    Every parameter becomes a ``FLOWRUNNER_PARAM_<NAME>`` environment variable,
+    so a name has to be usable there, and two names must not end up as the
+    same variable (``Date`` and ``date``).
+    """
+    problems: list[str] = []
+    exported: dict[str, str] = {}
+    for name in names:
+        if not isinstance(name, str) or not _PARAM_NAME.fullmatch(name):
+            problems.append(
+                f"parameter name {name!r} is not valid: use letters, digits and '_', not starting with a digit"
+            )
+            continue
+        variable = param_env_name(name)
+        other = exported.setdefault(variable, name)
+        if other != name:
+            problems.append(f"parameter names {other!r} and {name!r} collide: both are exported as {variable}")
+    return problems
 
 
 class Status:
@@ -52,20 +86,28 @@ class RetryPolicy:
     ``retries`` is the number of *extra* attempts after the first one. The wait
     before attempt ``n`` (n >= 2) is ``delay * backoff ** (n - 2)``, capped at
     ``max_delay``.
+
+    ``jitter`` (0 to 1) spreads that wait at random by up to the given share in
+    either direction, so that many tasks failing together do not all retry at
+    the same moment. The result never exceeds ``max_delay``.
     """
 
     retries: int = 0
     delay: float = 1.0
     backoff: float = 2.0
     max_delay: float = 60.0
+    jitter: float = 0.0
 
     @property
     def max_attempts(self) -> int:
         """Total number of attempts including the first."""
         return self.retries + 1
 
-    def delay_before(self, attempt: int) -> float:
-        """Return the pause in seconds before the given attempt number."""
+    def delay_before(self, attempt: int, rng: Callable[[], float] = random.random) -> float:
+        """Return the pause in seconds before the given attempt number.
+
+        ``rng`` returns a number in ``[0, 1)``; it is only used with ``jitter``.
+        """
         if attempt <= 1:
             return 0.0
         if self.delay == 0:
@@ -74,7 +116,10 @@ class RetryPolicy:
             delay = self.delay * self.backoff ** (attempt - 2)
         except OverflowError:  # too large for a float, so certainly above the cap
             return self.max_delay
-        return min(delay, self.max_delay)
+        delay = min(delay, self.max_delay)
+        if self.jitter:
+            delay *= 1.0 + self.jitter * (2.0 * rng() - 1.0)
+        return max(0.0, min(delay, self.max_delay))
 
 
 @dataclass(frozen=True)
@@ -94,6 +139,7 @@ class Task:
     env: dict[str, str] = field(default_factory=dict)
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     timeout: float | None = None
+    grace_period: float | None = None
     when: str | None = None
     cwd: str | None = None
     description: str = ""

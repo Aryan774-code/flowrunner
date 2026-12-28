@@ -225,3 +225,65 @@ def simulate(trigger: Trigger, start: datetime, runs: int) -> list[str]:
 )
 def test_daylight_saving_time(new_york: None, option: dict[str, str], start: datetime, expected: list[str]) -> None:
     assert simulate(make_trigger(**option), start, len(expected)) == expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", ["1_0", "1_0s", "1e3", "nan", "NaN", "infinity", "+5", "0x10", "١٠"])
+def test_parse_interval_only_takes_plain_numbers(value: str) -> None:
+    with pytest.raises(ScheduleError):
+        parse_interval(value)
+
+
+@pytest.mark.parametrize("expression", ["*/61 * * * *", "*/60 * * * *", "0 */24 * * *", "0 0 */32 * *", "0 0 * */13 *",
+                                        "0 0 * * */8", "0-59/100 * * * *"])
+def test_cron_rejects_steps_larger_than_the_field(expression: str) -> None:
+    with pytest.raises(ScheduleError, match="out of range"):
+        CronExpr.parse(expression)
+    with pytest.raises(ScheduleError):
+        make_trigger(cron=expression)
+
+
+def test_cron_weekday_and_month_names() -> None:
+    weekdays = CronExpr.parse("0 9 * * MON-FRI")
+    assert weekdays.weekdays == frozenset({1, 2, 3, 4, 5})
+    assert weekdays.weekday_restricted
+    # Friday 1 January 2027, 10:00: the next working-day 09:00 is Monday the 4th.
+    assert weekdays.next_after(datetime(2027, 1, 1, 10, 0)) == datetime(2027, 1, 4, 9, 0)
+
+    assert CronExpr.parse("0 0 * * sun,Wed").weekdays == frozenset({0, 3})
+    assert CronExpr.parse("0 0 1 JAN,jul-Sep *").months == frozenset({1, 7, 8, 9})
+    assert CronExpr.parse("0 0 * * MON-FRI/2").weekdays == frozenset({1, 3, 5})
+    assert CronExpr.parse("0 0 * * 1-FRI").weekdays == CronExpr.parse("0 0 * * 1-5").weekdays
+    assert CronExpr.parse("30 6 * DEC SAT").next_after(datetime(2026, 12, 29)) == datetime(2027, 12, 4, 6, 30)
+
+
+@pytest.mark.parametrize("expression", ["0 0 * * MONDAY", "0 0 * * XYZ", "0 0 * MON *", "0 0 * * JAN", "MON * * * *",
+                                        "0 0 JAN * *", "0 0 * * FRI-MON", "0 0 * * MO"])
+def test_cron_names_are_only_accepted_where_they_belong(expression: str) -> None:
+    with pytest.raises(ScheduleError):
+        CronExpr.parse(expression)
+
+
+@pytest.mark.parametrize(
+    ("shortcut", "same_as"),
+    [("@hourly", "0 * * * *"), ("@daily", "0 0 * * *"), ("@midnight", "0 0 * * *"), ("@weekly", "0 0 * * 0"),
+     ("@monthly", "0 0 1 * *"), ("@yearly", "0 0 1 1 *"), ("@annually", "0 0 1 1 *"), (" @Hourly ", "0 * * * *")],
+)
+def test_cron_shortcuts(shortcut: str, same_as: str) -> None:
+    parsed, plain = CronExpr.parse(shortcut), CronExpr.parse(same_as)
+    start = datetime(2026, 12, 29, 13, 45)
+    assert parsed.next_after(start) == plain.next_after(start)
+    assert (parsed.minutes, parsed.hours, parsed.days, parsed.months, parsed.weekdays) == (
+        plain.minutes, plain.hours, plain.days, plain.months, plain.weekdays)
+    assert make_trigger(cron=shortcut).describe() == f"cron '{shortcut.strip()}'"
+
+
+@pytest.mark.parametrize("expression", ["@reboot", "@", "@every 5m", "@hourly * * * *"])
+def test_unknown_cron_shortcuts_are_rejected(expression: str) -> None:
+    with pytest.raises(ScheduleError, match="unknown cron shortcut"):
+        CronExpr.parse(expression)
+
+
+@pytest.mark.parametrize("max_runs", [0, -1])
+def test_scheduler_rejects_a_run_count_below_one(max_runs: int) -> None:
+    with pytest.raises(ScheduleError, match="max_runs must be at least 1"):
+        Scheduler(IntervalTrigger(1), lambda: None, max_runs=max_runs)

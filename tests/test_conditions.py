@@ -82,3 +82,23 @@ def test_unparsable_sources_are_condition_errors() -> None:
     for source in ("params.a\0", "-" * 100_000 + "1"):
         with pytest.raises(ConditionError):
             Condition(source)
+
+
+def test_a_hyphenated_task_id_gets_a_hint_instead_of_a_syntax_complaint() -> None:
+    with pytest.raises(ConditionError) as info:
+        Condition("tasks.my-task.status == 'success'")
+    message = str(info.value)
+    assert 'tasks["my-task"]' in message
+    assert "BinOp" not in message and "unknown name" not in message
+
+    with pytest.raises(ConditionError, match=r'tasks\.load\.output\["row-count"\]'):
+        Condition("tasks.load.output.row-count > 0")
+    with pytest.raises(ConditionError, match="there is no arithmetic"):
+        Condition("params.rows - 1 > 2")
+
+
+def test_the_suggested_spelling_works() -> None:
+    namespace = {"tasks": {"my-task": {"status": "success", "output": {"row-count": 3}}}}
+    condition = Condition('tasks["my-task"].status == "success" and tasks["my-task"].output["row-count"] > 2')
+    assert condition.referenced_tasks() == {"my-task"}
+    assert condition.evaluate(namespace) is True

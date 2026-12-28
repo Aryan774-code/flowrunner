@@ -6,8 +6,9 @@ Two trigger types are supported:
   then at a fixed rate. Ticks missed because a run took too long are dropped
   rather than replayed in a burst.
 * :class:`CronTrigger` - the classic five-field cron syntax (minute, hour,
-  day of month, month, day of week) with ``*``, lists, ranges and steps.
-  Month and weekday names are not supported.
+  day of month, month, day of week) with ``*``, lists, ranges, steps, month
+  and weekday names (``JAN``, ``MON-FRI``) and the shortcuts ``@hourly``,
+  ``@daily``, ``@weekly``, ``@monthly`` and ``@yearly``.
 
 :class:`Scheduler` drives a trigger in the foreground. The clock and the sleep
 function are injectable so the loop can be tested without waiting.
@@ -30,6 +31,8 @@ from typing import Protocol
 from flowrunner.errors import ScheduleError
 
 _INTERVAL_PART = re.compile(r"(\d+(?:\.\d+)?)([smhd])")
+# float() alone would also take "1_0", "1e5", "inf" and "nan".
+_PLAIN_NUMBER = re.compile(r"\d+(?:\.\d*)?|\.\d+", re.ASCII)
 _UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
 _MAX_INTERVAL = 36500 * 86400.0
 #: Look at the clock at least this often while waiting: it may be adjusted, or the machine suspended.
@@ -50,9 +53,9 @@ def parse_interval(value: str | int | float) -> float:
         seconds = float(value)
     else:
         text = str(value).strip().lower().replace(" ", "")
-        try:
+        if _PLAIN_NUMBER.fullmatch(text):
             seconds = float(text)
-        except ValueError:
+        else:
             seconds, position = 0.0, 0
             for match in _INTERVAL_PART.finditer(text):
                 if match.start() != position:
@@ -71,7 +74,22 @@ def parse_interval(value: str | int | float) -> float:
 
 
 _CRON_FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day", 1, 31), ("month", 1, 12), ("weekday", 0, 7))
-_CRON_PART = re.compile(r"(?:\*|([0-9]+)(?:-([0-9]+))?)(?:/([0-9]+))?")
+_CRON_VALUE = r"[0-9]+|[A-Za-z]{3}"
+_CRON_PART = re.compile(rf"(?:\*|({_CRON_VALUE})(?:-({_CRON_VALUE}))?)(?:/([0-9]+))?")
+_CRON_NAMES = {
+    "month": {name: number for number, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), start=1)},
+    "weekday": {name: number for number, name in enumerate(("sun", "mon", "tue", "wed", "thu", "fri", "sat"))},
+}
+_CRON_SHORTCUTS = {
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+    "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+}
 # 29 February on a given weekday can be 40 years away (across 2100, not a leap year).
 _CRON_HORIZON = timedelta(days=366 * 41)
 
@@ -87,12 +105,25 @@ def _parse_cron_field(text: str, name: str, low: int, high: int) -> frozenset[in
         if start_text is None:  # "*"
             start, end = low, high
         else:
-            start = int(start_text)
-            end = int(end_text) if end_text else high if step_text else start
-        if step < 1 or start > end or start < low or end > high:
+            start = _cron_value(start_text, name, text)
+            end = _cron_value(end_text, name, text) if end_text else high if step_text else start
+        # A step above the largest value ("*/61" minutes) is a typo, not "once an hour".
+        if step < 1 or step > high or start > end or start < low or end > high:
             raise ScheduleError(f"cron {name} field out of range ({low}-{high}): {text!r}")
         values.update(range(start, end + 1, step))
     return frozenset(values)
+
+
+def _cron_value(token: str, name: str, text: str) -> int:
+    """Turn one number or name (``7``, ``JUL``, ``sun``) into its number."""
+    if token.isdigit():
+        if not token.isascii():
+            raise ScheduleError(f"invalid cron {name} field: {text!r}")
+        return int(token)
+    try:
+        return _CRON_NAMES[name][token.lower()]
+    except KeyError:
+        raise ScheduleError(f"invalid cron {name} field: {text!r}") from None
 
 
 @dataclass(frozen=True)
@@ -110,8 +141,15 @@ class CronExpr:
 
     @classmethod
     def parse(cls, expression: str) -> "CronExpr":
-        """Parse ``"*/15 9-17 * * 1-5"`` style expressions."""
-        fields = str(expression).split()
+        """Parse ``"*/15 9-17 * * 1-5"``, ``"0 9 * * MON-FRI"`` or ``"@hourly"``."""
+        text = str(expression).strip()
+        if text.startswith("@"):
+            try:
+                text = _CRON_SHORTCUTS[text.lower()]
+            except KeyError:
+                known = ", ".join(sorted(_CRON_SHORTCUTS))
+                raise ScheduleError(f"unknown cron shortcut {expression!r} (available: {known})") from None
+        fields = text.split()
         if len(fields) != 5:
             raise ScheduleError(
                 f"cron expression needs 5 fields (minute hour day month weekday), got {expression!r}"
@@ -122,7 +160,7 @@ class CronExpr:
         ]
         weekdays = frozenset(0 if day == 7 else day for day in parsed[4])  # 0 and 7 are Sunday
         return cls(
-            source=" ".join(fields),
+            source=str(expression).strip() if str(expression).strip().startswith("@") else " ".join(fields),
             minutes=parsed[0],
             hours=parsed[1],
             days=parsed[2],
@@ -273,6 +311,8 @@ class Scheduler:
         sleep: Callable[[float], None] = time.sleep,
         on_wait: Callable[[datetime], None] | None = None,
     ) -> None:
+        if max_runs is not None and max_runs < 1:
+            raise ScheduleError(f"max_runs must be at least 1, got {max_runs}")
         self.trigger = trigger
         self.job = job
         self.max_runs = max_runs

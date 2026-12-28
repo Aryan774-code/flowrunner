@@ -23,12 +23,15 @@ from __future__ import annotations
 
 import ast
 import operator
+import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from flowrunner.errors import ConditionError
 
 ROOT_NAMES = frozenset({"params", "env", "tasks"})
+# `tasks.my-task`, `params.dry-run`: a dotted name whose last part has hyphens in it.
+_HYPHENATED = re.compile(r"\b((?:params|env|tasks)(?:\.\w+)*)\.(\w+(?:-\w+)+)")
 _LITERAL_NAMES: dict[str, Any] = {"true": True, "false": False, "null": None, "none": None}
 
 _COMPARATORS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
@@ -81,6 +84,14 @@ class Condition:
 
     def _validate(self) -> None:
         for node in ast.walk(self._tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+                # `tasks.my-task.status` is read as a subtraction.
+                match = _HYPHENATED.search(self.source)
+                example = f'{match.group(1)}["{match.group(2)}"]' if match else 'tasks["my-task"]'
+                raise ConditionError(
+                    f"'-' is not supported in condition {self.source!r}: there is no arithmetic."
+                    f" A task id or key that contains a hyphen has to be quoted: {example}"
+                )
             if not isinstance(node, _ALLOWED_NODES):
                 raise ConditionError(
                     f"unsupported syntax in condition {self.source!r}: {type(node).__name__}"

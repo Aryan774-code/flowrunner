@@ -8,6 +8,7 @@ silently ignored at run time. All problems are reported in one pass.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ import yaml
 from flowrunner.conditions import Condition
 from flowrunner.dag import find_cycle, upstream_of
 from flowrunner.errors import ConditionError, ScheduleError, WorkflowError
-from flowrunner.models import RetryPolicy, Task, TriggerRule, Workflow
+from flowrunner.models import RetryPolicy, Task, TriggerRule, Workflow, param_name_problems
 from flowrunner.schedule import make_trigger
 
 _TASK_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
@@ -35,7 +36,9 @@ _TASK_KEYS = {
     "retry_delay",
     "retry_backoff",
     "retry_max_delay",
+    "retry_jitter",
     "timeout",
+    "grace_period",
     "when",
     "trigger",
     "cwd",
@@ -120,6 +123,7 @@ def parse_workflow(data: Any, *, path: Path | None = None, source_hash: str = ""
     if not isinstance(params, dict) or not all(isinstance(key, str) for key in params):
         problems.append("'params' must be a mapping with string keys")
         params = {}
+    problems.extend(f"params: {problem}" for problem in param_name_problems(params))
 
     max_parallel = data.get("max_parallel")
     if max_parallel is not None and (
@@ -178,7 +182,7 @@ def _string_mapping(value: Any, label: str, problems: list[str]) -> dict[str, st
 
 
 def _number(spec: dict[str, Any], key: str, label: str, problems: list[str], *, minimum: float,
-            exclusive: bool = False, integer: bool = False) -> Any:
+            maximum: float | None = None, exclusive: bool = False, integer: bool = False) -> Any:
     """Fetch an optional numeric option, recording a problem when it is invalid."""
     value = spec.get(key)
     if value is None:
@@ -186,21 +190,24 @@ def _number(spec: dict[str, Any], key: str, label: str, problems: list[str], *, 
     valid = not isinstance(value, bool) and isinstance(value, int if integer else (int, float))
     if valid:
         valid = (value > minimum if exclusive else value >= minimum) and (integer or _fits_float(value))
+    if valid and maximum is not None:
+        valid = value <= maximum
     if not valid:
         kind = "an integer" if integer else "a number"
         bound = f"> {minimum:g}" if exclusive else f">= {minimum:g}"
+        if maximum is not None:
+            bound += f" and <= {maximum:g}"
         problems.append(f"{label}: '{key}' must be {kind} {bound}")
         return None
     return value
 
 
 def _fits_float(value: int | float) -> bool:
-    """Return False for an integer literal that is too large for a float."""
+    """Return False for infinity, and for an integer literal that is too large for a float."""
     try:
-        float(value)
+        return math.isfinite(float(value))
     except OverflowError:
         return False
-    return True
 
 
 def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
@@ -247,13 +254,16 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
     delay = _number(spec, "retry_delay", label, problems, minimum=0)
     backoff = _number(spec, "retry_backoff", label, problems, minimum=1)
     max_delay = _number(spec, "retry_max_delay", label, problems, minimum=0)
+    jitter = _number(spec, "retry_jitter", label, problems, minimum=0, maximum=1)
     timeout = _number(spec, "timeout", label, problems, minimum=0, exclusive=True)
+    grace = _number(spec, "grace_period", label, problems, minimum=0)
     defaults = RetryPolicy()
     retry = RetryPolicy(
         retries=retries if retries is not None else defaults.retries,
         delay=float(delay) if delay is not None else defaults.delay,
         backoff=float(backoff) if backoff is not None else defaults.backoff,
         max_delay=float(max_delay) if max_delay is not None else defaults.max_delay,
+        jitter=float(jitter) if jitter is not None else defaults.jitter,
     )
 
     when = spec.get("when")
@@ -294,6 +304,7 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
         env=env,
         retry=retry,
         timeout=float(timeout) if timeout is not None else None,
+        grace_period=float(grace) if grace is not None else None,
         when=when,
         cwd=cwd,
         description=str(spec.get("description") or ""),
