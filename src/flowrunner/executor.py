@@ -23,6 +23,10 @@ from flowrunner.logs import attempt_header
 from flowrunner.models import Task
 
 _POLL_SECONDS = 0.1
+#: Seconds a task gets to finish after SIGTERM before it is killed (``grace_period``).
+DEFAULT_GRACE_PERIOD = 5.0
+_GROUP_POLL_SECONDS = 0.05
+_PYRUNNER = str(Path(__file__).with_name("pyrunner.py"))
 _ERROR_TAIL_CHARS = 300
 _ERROR_TAIL_BYTES = 64 * 1024
 
@@ -41,26 +45,26 @@ class AttemptResult:
 
 
 def kill_process_tree(process: subprocess.Popen[bytes]) -> None:
-    """Terminate ``process`` and everything it spawned.
+    """Kill ``process`` and everything it spawned, at once.
 
     Killing only the direct child is not enough: a shell step runs under a
     shell, and on Windows a virtualenv ``python.exe`` is a launcher that starts
     the real interpreter as a child.
     """
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "nt":
+    if os.name == "nt":
+        if process.poll() is not None:
+            return
+        try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(process.pid)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        pass
+        except OSError:
+            pass
+    else:
+        _signal_group(process.pid, _SIGKILL)
     try:
         process.kill()
     except OSError:
@@ -69,6 +73,61 @@ def kill_process_tree(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:  # pragma: no cover - defensive
         pass
+
+
+#: Not every platform defines these names; they are only used on POSIX.
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+_killpg = getattr(os, "killpg", None)
+
+
+def _signal_group(group: int, number: int) -> bool:
+    """Signal a process group. Return False when there is nobody left to signal."""
+    if _killpg is None:  # Windows
+        return False
+    try:
+        _killpg(group, number)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Processes we may not signal (or, on macOS, only zombies): nothing we can do.
+        return False
+    except OSError:
+        return False
+    return True
+
+
+def stop_process_tree(process: subprocess.Popen[bytes], grace: float = DEFAULT_GRACE_PERIOD) -> None:
+    """Stop ``process`` and whatever it started: SIGTERM, a grace period, then SIGKILL.
+
+    Every attempt runs in a process group of its own (POSIX). The group is
+    signalled as a whole, so this also ends background processes that outlive
+    the step's main process; it is therefore called after every attempt, not
+    only when one is timed out or cancelled. A process that moved itself to
+    another session (a real daemon) is not affected.
+
+    Windows has no equivalent that is safe to use here, so a running process
+    tree is killed at once and nothing is done after a normal exit.
+    """
+    if os.name == "nt":
+        kill_process_tree(process)
+        return
+    group = process.pid
+    process.poll()  # reap the leader, or its zombie keeps the group "alive"
+    if _signal_group(group, signal.SIGTERM):
+        deadline = time.monotonic() + max(0.0, grace)
+        while True:
+            process.poll()
+            if not _signal_group(group, 0):
+                break
+            if time.monotonic() >= deadline:
+                _signal_group(group, _SIGKILL)
+                break
+            time.sleep(_GROUP_POLL_SECONDS)
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+        process.kill()
+        process.wait()
 
 
 def _last_line(log_path: Path, offset: int) -> str:
@@ -110,10 +169,12 @@ def run_attempt(
 ) -> AttemptResult:
     """Execute one attempt of ``task`` and wait for it to finish.
 
-    The attempt ends when the process exits, when ``task.timeout`` elapses
-    (the process tree is killed) or when ``cancel`` is set. ``resume`` is the
-    number of times the run has been resumed; it only labels the log section.
+    The attempt ends when the process exits, when ``task.timeout`` elapses or
+    when ``cancel`` is set. In the last two cases the process tree is asked to
+    stop and killed after ``task.grace_period``. ``resume`` is the number of
+    times the run has been resumed; it only labels the log section.
     """
+    grace = DEFAULT_GRACE_PERIOD if task.grace_period is None else task.grace_period
     started = time.monotonic()
     payload_path = work_dir / f"{task.id}.payload.json"
     result_path = work_dir / f"{task.id}.result.json"
@@ -126,7 +187,10 @@ def run_attempt(
         except (TypeError, ValueError) as exc:
             return AttemptResult(ok=False, error=f"arguments are not JSON-serialisable: {exc}")
         result_path.unlink(missing_ok=True)
-        command: str | list[str] = [sys.executable, "-m", "flowrunner.pyrunner", str(payload_path), str(result_path)]
+        # -P and the script path, not `-m`: with `-m` the task's working directory
+        # comes first on sys.path, and a `json.py` there would replace the
+        # standard library for the runner itself.
+        command: str | list[str] = [sys.executable, "-P", _PYRUNNER, str(payload_path), str(result_path)]
     elif isinstance(task.shell, str):
         command, use_shell = task.shell, True
     else:
@@ -155,22 +219,27 @@ def run_attempt(
 
         deadline = started + task.timeout if task.timeout is not None else None
         result = AttemptResult(ok=False)
-        while True:
-            try:
-                result.exit_code = process.wait(timeout=_POLL_SECONDS)
-                break
-            except subprocess.TimeoutExpired:
-                pass
-            if cancel.is_set():
+        try:
+            while True:
+                try:
+                    result.exit_code = process.wait(timeout=_POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if cancel.is_set():
+                    result.cancelled = True
+                    result.error = "cancelled"
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    result.timed_out = True
+                    result.error = f"timed out after {task.timeout:g}s"
+                    break
+        finally:
+            # Also after a normal exit: a step may leave background processes behind.
+            if result.timed_out or result.cancelled or os.name != "nt":
+                stop_process_tree(process, grace)
+            elif process.poll() is None:  # an error in the loop above, on Windows
                 kill_process_tree(process)
-                result.cancelled = True
-                result.error = "cancelled"
-                break
-            if deadline is not None and time.monotonic() >= deadline:
-                kill_process_tree(process)
-                result.timed_out = True
-                result.error = f"timed out after {task.timeout:g}s"
-                break
 
     result.duration = time.monotonic() - started
     try:

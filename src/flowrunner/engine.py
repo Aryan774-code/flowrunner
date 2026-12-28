@@ -34,7 +34,7 @@ from flowrunner.executor import AttemptResult, run_attempt
 from flowrunner.loader import load_workflow
 from flowrunner.locks import RunLock
 from flowrunner.logs import EventLog, task_log_path
-from flowrunner.models import Status, Task, TriggerRule, Workflow
+from flowrunner.models import Status, Task, TriggerRule, Workflow, param_env_name, param_name_problems
 from flowrunner.store import Store, utc_now
 
 DEFAULT_MAX_PARALLEL = 4
@@ -69,11 +69,25 @@ def new_run_id(now: datetime | None = None) -> str:
 
 def _param_env(params: dict[str, Any]) -> dict[str, str]:
     """Expose run parameters to steps as ``FLOWRUNNER_PARAM_<NAME>`` variables."""
-    result = {}
-    for key, value in params.items():
-        text = str(value).lower() if isinstance(value, bool) else str(value)
-        result[f"FLOWRUNNER_PARAM_{key.upper()}"] = text
-    return result
+    return {param_env_name(key): _param_text(value) for key, value in params.items()}
+
+
+def _param_text(value: Any) -> str:
+    """Render a parameter for the environment: strings as they are, the rest as JSON.
+
+    So ``true``, ``5``, ``null`` and ``["a", "b"]`` read the same in a shell
+    step as in the workflow file, and a list can be parsed again.
+    """
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _check_param_names(params: dict[str, Any]) -> None:
+    """Refuse parameters that cannot be exported, e.g. ``--param Date=`` next to ``date``."""
+    problems = param_name_problems(params)
+    if problems:
+        raise FlowrunnerError("; ".join(problems))
 
 
 def _plain_params(params: dict[str, Any]) -> dict[str, Any]:
@@ -113,6 +127,7 @@ class Engine:
     def run(self, workflow: Workflow, params: dict[str, Any] | None = None) -> RunSummary:
         """Start a new run of ``workflow`` and block until it finishes."""
         merged = _plain_params({**workflow.params, **(params or {})})
+        _check_param_names(merged)
         run_id = new_run_id()
         with self._lock(run_id):
             self.store.create_run(run_id, workflow, merged)
@@ -156,10 +171,18 @@ class Engine:
             workflow = load_workflow(record.workflow_path)
         changed = bool(record.workflow_hash) and record.workflow_hash != workflow.source_hash
         merged = _plain_params({**workflow.params, **record.params, **(params or {})})
+        _check_param_names(merged)
+        # A task below a skipped one may have succeeded. If the skipped task
+        # runs this time, that result is stale (see `_revived`).
+        revivable = {
+            task.task_id
+            for task in self.store.get_tasks(record.id)
+            if task.status == Status.SKIPPED and task.task_id in workflow.tasks
+        }
         reset = self.store.prepare_resume(record.id, workflow)
         self.store.update_run(record.id, params=merged)
         return self._execute(workflow, record.id, merged, resume=record.resumes + 1, reset=reset,
-                             workflow_changed=changed)
+                             workflow_changed=changed, revivable=revivable)
 
     # -- scheduling loop ---------------------------------------------------
 
@@ -172,8 +195,10 @@ class Engine:
         resume: int = 0,
         reset: list[str] | None = None,
         workflow_changed: bool = False,
+        revivable: set[str] | None = None,
     ) -> RunSummary:
         run_dir = self._run_dir(run_id)
+        revivable = set(revivable or ())
         records = {record.task_id: record for record in self.store.get_tasks(run_id)}
         status = {task_id: records[task_id].status for task_id in workflow.tasks}
         attempts = {task_id: records[task_id].attempts for task_id in workflow.tasks}
@@ -211,7 +236,7 @@ class Engine:
             try:
                 while True:
                     self._schedule(workflow, run_id, params, order, upstream, status, attempts, outputs, futures, pool,
-                                   log, cancel, run_dir, resume)
+                                   log, cancel, run_dir, resume, revivable)
                     if not futures:
                         break
                     # A timed wait keeps Ctrl+C responsive on Windows, where an untimed
@@ -272,8 +297,13 @@ class Engine:
         cancel: threading.Event,
         run_dir: Path,
         resume: int,
+        revivable: set[str],
     ) -> None:
-        """Resolve every task that can be decided now; submit the runnable ones."""
+        """Resolve every task that can be decided now; submit the runnable ones.
+
+        ``revivable`` holds the tasks that were skipped before this resume and
+        have not been decided again yet. Everything below them waits.
+        """
         submitted = set(futures.values())
         progressed = True
         while progressed:
@@ -282,8 +312,11 @@ class Engine:
                 if status[task_id] != Status.PENDING or task_id in submitted:
                     continue
                 task = workflow.tasks[task_id]
+                if revivable and not revivable.isdisjoint(upstream[task_id]):
+                    continue  # a kept result above this task may still be withdrawn
                 failed = [need for need in task.needs if status[need] in Status.BLOCKING]
                 if failed and task.trigger == TriggerRule.ALL_SUCCESS:
+                    self._revived(run_id, task_id, order, upstream, status, attempts, outputs, log, revivable)
                     status[task_id] = Status.UPSTREAM_FAILED
                     self.store.update_task(
                         run_id, task_id, status=Status.UPSTREAM_FAILED, error=f"upstream failed: {', '.join(failed)}"
@@ -298,6 +331,7 @@ class Engine:
                 if not all(status[other] in Status.FINISHED for other in awaited):
                     continue
                 if task.trigger == TriggerRule.ON_FAILURE and not failed:
+                    revivable.discard(task_id)  # skipped again: what follows it is still valid
                     self._skip(run_id, task_id, "no dependency failed (trigger: on_failure)", status, log,
                                trigger=task.trigger)
                     progressed = True
@@ -319,6 +353,7 @@ class Engine:
                     try:
                         should_run = Condition(task.when).evaluate(namespace)
                     except ConditionError as exc:
+                        self._revived(run_id, task_id, order, upstream, status, attempts, outputs, log, revivable)
                         status[task_id] = Status.FAILED
                         self.store.update_task(run_id, task_id, status=Status.FAILED, error=str(exc),
                                                finished_at=utc_now())
@@ -326,10 +361,12 @@ class Engine:
                         progressed = True
                         continue
                     if not should_run:
+                        revivable.discard(task_id)
                         self._skip(run_id, task_id, f"condition is false ({task.when})", status, log, when=task.when)
                         progressed = True
                         continue
 
+                self._revived(run_id, task_id, order, upstream, status, attempts, outputs, log, revivable)
                 context = {
                     "run_id": run_id,
                     "workflow": workflow.name,
@@ -350,6 +387,38 @@ class Engine:
                                      resume)
                 futures[future] = task_id
                 submitted.add(task_id)
+
+    def _revived(
+        self,
+        run_id: str,
+        task_id: str,
+        order: list[str],
+        upstream: dict[str, set[str]],
+        status: dict[str, str],
+        attempts: dict[str, int],
+        outputs: dict[str, Any],
+        log: EventLog,
+        revivable: set[str],
+    ) -> None:
+        """Withdraw the kept results below a task that was skipped and is not skipped now.
+
+        Those tasks ran as if ``task_id`` did not exist. Now it runs (or fails),
+        so they have to follow it again. None of them can be running: the
+        scheduler holds back everything below an undecided revivable task.
+        """
+        if task_id not in revivable:
+            return
+        revivable.discard(task_id)
+        stale = [other for other in order if task_id in upstream[other] and status[other] == Status.SUCCESS]
+        for other in stale:
+            status[other] = Status.PENDING
+            attempts[other] = 0
+            outputs[other] = None
+            self.store.update_task(run_id, other, status=Status.PENDING, attempts=0, exit_code=None, error=None,
+                                   output=None, started_at=None, finished_at=None, duration=None)
+        if stale:
+            log.emit("tasks_reset", f"was skipped before and is not now; running again: {', '.join(stale)}",
+                     task=task_id, rerun=stale)
 
     def _skip(self, run_id: str, task_id: str, reason: str, status: dict[str, str], log: EventLog,
               **fields: Any) -> None:

@@ -318,3 +318,117 @@ def test_a_condition_cannot_see_tasks_that_are_not_upstream(project: Project) ->
 def test_null_byte_in_a_command_is_a_normal_failure(project: Project) -> None:
     summary = project.run('tasks: {a: {shell: ["echo", "a\\0b"]}}')
     assert project.tasks(summary.run_id)["a"].error.startswith("could not start process")
+
+
+SHADOW = "raise RuntimeError('this file must never be imported instead of the standard library')\n"
+
+
+@pytest.mark.parametrize("name", ["json", "inspect", "io", "importlib", "pathlib", "csv"])
+def test_a_file_named_like_a_standard_module_does_not_break_python_steps(project: Project, name: str) -> None:
+    (project.root / f"{name}.py").write_text(SHADOW, encoding="utf-8")
+    (project.root / "uses_stdlib.py").write_text(
+        "import csv, json\n\n\ndef dump():\n    return json.dumps({'ok': csv.QUOTE_ALL})\n", encoding="utf-8"
+    )
+    summary = project.run('tasks: {dump: {python: "uses_stdlib:dump"}}')
+    assert summary.ok, project.task_log(summary.run_id, "dump")
+    assert project.tasks(summary.run_id)["dump"].output == '{"ok": 1}'
+
+
+def test_python_steps_are_not_shadowed_from_the_task_cwd_either(project: Project) -> None:
+    (project.root / "sub").mkdir()
+    (project.root / "sub" / "json.py").write_text(SHADOW, encoding="utf-8")
+    summary = project.run('tasks: {add: {python: "steps:add", args: {a: 1, b: 2}, cwd: sub}}')
+    assert summary.ok, project.task_log(summary.run_id, "add")
+    assert project.tasks(summary.run_id)["add"].output == 3
+
+
+def test_modules_beside_the_workflow_still_win_over_installed_packages(project: Project) -> None:
+    # `yaml` is installed (flowrunner needs it); a local module of that name is the user's choice.
+    (project.root / "yaml.py").write_text("MARK = 'local'\n", encoding="utf-8")
+    (project.root / "which.py").write_text("import yaml\n\n\ndef mark():\n    return yaml.MARK\n", encoding="utf-8")
+    summary = project.run('tasks: {mark: {python: "which:mark"}}')
+    assert summary.ok, project.task_log(summary.run_id, "mark")
+    assert project.tasks(summary.run_id)["mark"].output == "local"
+
+
+CHAIN = """
+params: {go: false}
+tasks:
+  a: {python: "steps:count_call", args: {path: a.calls}, when: params.go}
+  b: {python: "steps:count_call", args: {path: b.calls}, needs: a}
+  c: {python: "steps:require_file", args: {path: marker}, needs: b}
+  side: {python: "steps:count_call", args: {path: side.calls}}
+"""
+
+
+def calls(project: Project, name: str) -> int:
+    path = project.root / f"{name}.calls"
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+def test_resume_reruns_what_follows_a_task_that_was_skipped_and_now_runs(project: Project) -> None:
+    failed = project.run(CHAIN)
+    assert failed.tasks == {"a": Status.SKIPPED, "b": Status.SUCCESS, "c": Status.FAILED, "side": Status.SUCCESS}
+    (project.root / "marker").write_text("x", encoding="utf-8")
+
+    resumed = project.engine().resume(failed.run_id, params={"go": True})
+
+    assert resumed.ok
+    assert set(resumed.tasks.values()) == {Status.SUCCESS}
+    assert (calls(project, "a"), calls(project, "b")) == (1, 2)  # b ran again, after a
+    assert calls(project, "side") == 1  # not below a: kept
+    tasks = project.tasks(failed.run_id)
+    assert tasks["b"].output == 2 and tasks["b"].attempts == 1
+    events = project.events(failed.run_id)
+    reset = next(event for event in events if event["event"] == "tasks_reset")
+    assert (reset["task"], reset["rerun"]) == ("a", ["b"])
+    started = [event["task"] for event in events if event["event"] == "task_started"]
+    assert started[-3:] == ["a", "b", "c"]  # c waited for the decision about a
+
+
+def test_resume_keeps_what_follows_a_task_that_is_skipped_again(project: Project) -> None:
+    failed = project.run(CHAIN)
+    (project.root / "marker").write_text("x", encoding="utf-8")
+
+    resumed = project.engine().resume(failed.run_id)
+
+    assert resumed.tasks == {"a": Status.SKIPPED, "b": Status.SUCCESS, "c": Status.SUCCESS, "side": Status.SUCCESS}
+    assert (calls(project, "a"), calls(project, "b")) == (0, 1)
+    assert not [event for event in project.events(failed.run_id) if event["event"] == "tasks_reset"]
+
+
+def test_resume_blocks_what_follows_a_skipped_task_that_now_fails(project: Project) -> None:
+    failed = project.run(
+        """
+        params: {go: false}
+        tasks:
+          a: {python: "steps:fail", when: params.go}
+          b: {python: "steps:count_call", args: {path: b.calls}, needs: a}
+          c: {python: "steps:fail", needs: b}
+        """
+    )
+    assert failed.tasks == {"a": Status.SKIPPED, "b": Status.SUCCESS, "c": Status.FAILED}
+
+    resumed = project.engine().resume(failed.run_id, params={"go": True})
+
+    assert resumed.tasks == {"a": Status.FAILED, "b": Status.UPSTREAM_FAILED, "c": Status.UPSTREAM_FAILED}
+    assert calls(project, "b") == 1
+    assert project.tasks(failed.run_id)["b"].output is None
+
+
+def test_resume_withdraws_results_through_several_levels(project: Project) -> None:
+    failed = project.run(
+        """
+        params: {go: false}
+        tasks:
+          gate: {python: "steps:count_call", args: {path: gate.calls}, when: params.go}
+          one: {python: "steps:count_call", args: {path: one.calls}, needs: gate}
+          two: {python: "steps:count_call", args: {path: two.calls}, needs: one}
+          three: {python: "steps:require_file", args: {path: marker}, needs: two}
+        """
+    )
+    assert failed.tasks["three"] == Status.FAILED
+    (project.root / "marker").write_text("x", encoding="utf-8")
+    resumed = project.engine().resume(failed.run_id, params={"go": True})
+    assert resumed.ok
+    assert [calls(project, name) for name in ("gate", "one", "two")] == [1, 2, 2]

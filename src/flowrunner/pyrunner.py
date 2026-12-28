@@ -2,10 +2,16 @@
 
 The engine never calls user code in its own process. A Python step is run as::
 
-    python -m flowrunner.pyrunner <payload.json> <result.json>
+    python -P .../flowrunner/pyrunner.py <payload.json> <result.json>
 
 so that it can be timed out and killed like any other command, cannot corrupt
 the scheduler's state, and gets the same environment handling as shell steps.
+
+This file is run as a script and only uses the standard library. ``-P`` keeps
+the working directory off ``sys.path``, and the workflow's directory is added
+*after* the standard library, so a file such as ``json.py`` next to the
+workflow can never take the place of a standard module. It still comes before
+installed packages, as a script's own directory would.
 
 The payload holds the ``module:callable`` target, its keyword arguments and
 the run context. The callable's return value must be JSON-serialisable; it is
@@ -18,8 +24,10 @@ import importlib
 import inspect
 import io
 import json
+import os
+import site
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +68,32 @@ def _use_utf8_output() -> None:
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+def _site_directories() -> set[str]:
+    """Return where installed packages live, normalised for comparison."""
+    found: list[str] = []
+    for getter in ("getsitepackages", "getusersitepackages"):
+        try:
+            value = getattr(site, getter)()
+        except Exception:  # not available in every embedded or frozen interpreter
+            continue
+        found.extend([value] if isinstance(value, str) else value)
+    return {os.path.normcase(os.path.abspath(entry)) for entry in found}
+
+
+def add_import_paths(entries: Iterable[str]) -> None:
+    """Make ``entries`` importable: after the standard library, before installed packages."""
+    site_directories = _site_directories()
+    position = len(sys.path)
+    for index, existing in enumerate(sys.path):
+        if existing and os.path.normcase(os.path.abspath(existing)) in site_directories:
+            position = index
+            break
+    for entry in entries:
+        if entry not in sys.path:
+            sys.path.insert(position, entry)
+            position += 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the step described by the payload file and store its result."""
     arguments = sys.argv[1:] if argv is None else argv
@@ -68,9 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     _use_utf8_output()
     payload = json.loads(Path(arguments[0]).read_text(encoding="utf-8"))
-    for entry in reversed(payload.get("sys_path", [])):
-        if entry not in sys.path:
-            sys.path.insert(0, entry)
+    add_import_paths(payload.get("sys_path", []))
 
     func = resolve_target(payload["target"])
     kwargs = dict(payload.get("args") or {})
