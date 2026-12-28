@@ -16,7 +16,8 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.1.0"
+#: The one place the version is written; packaging reads it from here.
+__version__ = "0.2.0"
 
 _EXPORTS = {
     "Engine": "flowrunner.engine",
@@ -31,7 +32,19 @@ _EXPORTS = {
     "Store": "flowrunner.store",
 }
 
-__all__ = ["__version__", *sorted(_EXPORTS)]
+__all__ = [
+    "Engine",
+    "FlowrunnerError",
+    "RunSummary",
+    "Status",
+    "Store",
+    "Task",
+    "Workflow",
+    "WorkflowError",
+    "__version__",
+    "load_workflow",
+    "parse_workflow",
+]
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers and IDEs only
     from flowrunner.engine import Engine, RunSummary
