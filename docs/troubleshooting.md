@@ -80,6 +80,32 @@ process group of an attempt is stopped when the attempt ends. Start a process
 that has to stay in a session of its own, see
 [Stopping tasks](reference.md#stopping-tasks).
 
+**`cannot fill in ${{ tasks.a.output.x }}: it has no value`.** The upstream
+task printed no such field, was skipped, or has no output at all (a shell
+step needs `capture: json` to have one). `flowrunner status RUN_ID --json`
+shows every task's output.
+
+**`standard output is not valid JSON (capture: json)`.** The program printed
+something besides its JSON, often a progress line. Send progress to standard
+error, or use the program's quiet option. `flowrunner logs RUN_ID TASK` shows
+what it printed.
+
+**`expected output file is missing`.** The step ended with exit code 0 but
+did not write a file named in `produces`. Paths are relative to the task's
+`cwd`, which defaults to the directory of the workflow file, not the
+directory flowrunner was started in.
+
+**`helper process was not ready after 30s`** or **`ended before it was
+ready`.** The log of the task (`flowrunner logs RUN_ID TASK`) has what the
+helper printed. Check the port or pattern in `ready`, whether the port is
+already taken, and whether the program buffers its output (a `ready: {log:
+...}` pattern only sees what has been flushed).
+
+**A port is still in use after flowrunner was killed.** A runner that is
+killed outright cannot stop its helper processes. Stop them yourself; to stop
+a run from another program, send SIGINT or SIGTERM (Ctrl+Break on Windows),
+see [integration](integration.md#stopping-a-run-from-another-program).
+
 **`could not evaluate condition ...: TypeError`.** The condition compared
 values that cannot be compared, usually `null` with a number because a key is
 missing. Guard it: `tasks.a.output.rows and tasks.a.output.rows > 0`.

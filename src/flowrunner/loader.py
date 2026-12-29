@@ -18,8 +18,9 @@ import yaml
 from flowrunner.conditions import Condition
 from flowrunner.dag import find_cycle, upstream_of
 from flowrunner.errors import ConditionError, ScheduleError, WorkflowError
-from flowrunner.models import RetryPolicy, Task, TriggerRule, Workflow, param_name_problems
+from flowrunner.models import Capture, Ready, RetryPolicy, Task, TriggerRule, Workflow, param_name_problems
 from flowrunner.schedule import make_trigger
+from flowrunner.templates import TemplateError, check, has_placeholder
 
 _TASK_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 _PYTHON_TARGET = re.compile(r"[A-Za-z_][\w.]*:[A-Za-z_][\w.]*")
@@ -42,7 +43,12 @@ _TASK_KEYS = {
     "when",
     "trigger",
     "cwd",
+    "capture",
+    "produces",
+    "background",
+    "ready",
 }
+_READY_KEYS = {"port", "host", "file", "log", "timeout"}
 
 
 class _Loader(yaml.SafeLoader):
@@ -292,6 +298,43 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
         problems.append(f"{label}: 'cwd' must be a path string")
         cwd = None
 
+    capture = spec.get("capture")
+    if capture is not None:
+        if capture not in Capture.ALL:
+            problems.append(f"{label}: 'capture' must be one of {', '.join(Capture.ALL)}")
+        elif python is not None:
+            problems.append(f"{label}: 'capture' is only valid for shell steps (a python step returns its output)")
+
+    produces_raw = spec.get("produces") or []
+    if isinstance(produces_raw, str):
+        produces_raw = [produces_raw]
+    if not isinstance(produces_raw, list) or not all(isinstance(item, str) and item.strip() for item in produces_raw):
+        problems.append(f"{label}: 'produces' must be a file path or a list of file paths")
+        produces_raw = []
+
+    background = spec.get("background")
+    if background is None:
+        background = False
+    elif not isinstance(background, bool):
+        problems.append(f"{label}: 'background' must be true or false")
+        background = False
+    ready = None
+    if spec.get("ready") is not None:
+        if not background:
+            problems.append(f"{label}: 'ready' is only valid together with 'background: true'")
+        else:
+            ready = _parse_ready(spec["ready"], label, problems)
+    if background:
+        if python is not None:
+            problems.append(f"{label}: 'background' is only valid for shell steps")
+        for key, reason in (
+            ("timeout", "a helper process runs until the tasks that need it have ended; see 'ready: {timeout: ...}'"),
+            ("capture", "a helper process has not ended when the next task starts"),
+            ("produces", "a helper process has not ended when the next task starts; see 'ready: {file: ...}'"),
+        ):
+            if spec.get(key) is not None:
+                problems.append(f"{label}: '{key}' cannot be combined with 'background: true': {reason}")
+
     env = _string_mapping(spec.get("env"), f"{label}: env", problems)
     if len(problems) > before:
         return None
@@ -309,7 +352,73 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
         cwd=cwd,
         description=str(spec.get("description") or ""),
         trigger=trigger,
+        capture=capture,
+        produces=tuple(dict.fromkeys(produces_raw)),
+        background=background,
+        ready=ready,
     )
+
+
+def _parse_ready(spec: Any, label: str, problems: list[str]) -> Ready | None:
+    """Validate the ``ready`` block of a helper process."""
+    if not isinstance(spec, dict):
+        problems.append(f"{label}: 'ready' must be a mapping with one of 'port', 'file' and 'log'")
+        return None
+    before = len(problems)
+    for key in sorted(set(map(str, spec)) - _READY_KEYS):
+        problems.append(f"{label}: ready: unknown key '{key}'")
+    given = [key for key in ("port", "file", "log") if spec.get(key) is not None]
+    if len(given) > 1:
+        problems.append(f"{label}: ready: only one of 'port', 'file' and 'log' may be given, got {', '.join(given)}")
+
+    port = spec.get("port")
+    if port is not None:
+        is_number = isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+        if not is_number and not (isinstance(port, str) and has_placeholder(port)):
+            problems.append(f"{label}: ready: 'port' must be a number from 1 to 65535 or a ${{{{ ... }}}} placeholder")
+    host = spec.get("host")
+    if host is None:
+        host = Ready.host
+    elif not isinstance(host, str) or not host.strip():
+        problems.append(f"{label}: ready: 'host' must be a host name or address")
+    elif port is None:
+        problems.append(f"{label}: ready: 'host' is only used together with 'port'")
+    file = spec.get("file")
+    if file is not None and not (isinstance(file, str) and file.strip()):
+        problems.append(f"{label}: ready: 'file' must be a file path")
+    pattern = spec.get("log")
+    if pattern is not None:
+        if not isinstance(pattern, str) or not pattern:
+            problems.append(f"{label}: ready: 'log' must be a regular expression")
+        else:
+            try:
+                re.compile(pattern)
+            except (re.error, RecursionError, OverflowError) as exc:
+                problems.append(f"{label}: ready: 'log' is not a valid regular expression: {exc}")
+    timeout = _number(spec, "timeout", f"{label}: ready", problems, minimum=0, exclusive=True)
+    if len(problems) > before:
+        return None
+    return Ready(port=port, host=host, file=file, log=pattern,
+                 timeout=float(timeout) if timeout is not None else Ready.timeout)
+
+
+def templated_texts(task: Task) -> list[tuple[str, str]]:
+    """Return every text of a task in which ``${{ ... }}`` is filled in, as (where, text)."""
+    texts: list[tuple[str, str]] = []
+    if isinstance(task.shell, str):
+        texts.append(("shell", task.shell))
+    elif task.shell is not None:
+        texts.extend(("shell", part) for part in task.shell)
+    texts.extend((f"env: {name}", value) for name, value in task.env.items())
+    if task.cwd is not None:
+        texts.append(("cwd", task.cwd))
+    texts.extend(("produces", path) for path in task.produces)
+    if task.ready is not None:
+        if isinstance(task.ready.port, str):
+            texts.append(("ready: port", task.ready.port))
+        if task.ready.file is not None:
+            texts.append(("ready: file", task.ready.file))
+    return texts
 
 
 def _validate_graph(tasks: dict[str, Task], declared: set[str], problems: list[str]) -> None:
@@ -328,12 +437,24 @@ def _validate_graph(tasks: dict[str, Task], declared: set[str], problems: list[s
         return
 
     for task in tasks.values():
-        if task.when is None:
-            continue
         upstream = upstream_of(graph, task.id)
-        for referenced in sorted(Condition(task.when).referenced_tasks() - upstream):
-            reason = "is not defined" if referenced not in declared else f"is not upstream of '{task.id}' (add it to 'needs')"
-            problems.append(f"task '{task.id}': 'when' refers to task '{referenced}', which {reason}")
+        references: list[tuple[str, set[str]]] = []
+        if task.when is not None:
+            references.append(("'when'", Condition(task.when).referenced_tasks()))
+        for where, text in templated_texts(task):
+            try:
+                references.append((f"'{where}'", check(text)))
+            except TemplateError as exc:
+                problems.append(f"task '{task.id}': {where}: {exc}")
+        seen: set[tuple[str, str]] = set()
+        for where, referenced_tasks in references:
+            for referenced in sorted(referenced_tasks - upstream):
+                if (where, referenced) in seen:
+                    continue
+                seen.add((where, referenced))
+                reason = ("is not defined" if referenced not in declared
+                          else f"is not upstream of '{task.id}' (add it to 'needs')")
+                problems.append(f"task '{task.id}': {where} refers to task '{referenced}', which {reason}")
 
 
 def _validate_schedule(schedule: Any, problems: list[str]) -> dict[str, Any] | None:

@@ -122,6 +122,41 @@ class RetryPolicy:
         return max(0.0, min(delay, self.max_delay))
 
 
+class Capture:
+    """What becomes of a shell step's standard output (``capture``)."""
+
+    JSON = "json"
+    TEXT = "text"
+
+    ALL = (JSON, TEXT)
+
+
+@dataclass(frozen=True)
+class Ready:
+    """How to tell that a helper process (``background: true``) can be used.
+
+    At most one of ``port``, ``file`` and ``log`` is set; with none of them the
+    helper counts as ready once it has started and is still there a moment
+    later. ``port`` may still hold a ``${{ ... }}`` placeholder as text.
+    """
+
+    port: int | str | None = None
+    host: str = "127.0.0.1"
+    file: str | None = None
+    log: str | None = None
+    timeout: float = 30.0
+
+    def describe(self) -> str:
+        """Say what is being waited for, for error messages."""
+        if self.port is not None:
+            return f"port {self.port} on {self.host}"
+        if self.file is not None:
+            return f"file {self.file}"
+        if self.log is not None:
+            return f"output matching {self.log!r}"
+        return "the process to start"
+
+
 @dataclass(frozen=True)
 class Task:
     """One step of a workflow.
@@ -129,6 +164,11 @@ class Task:
     Exactly one of ``shell`` and ``python`` is set. ``shell`` is either a
     command line (run through the platform shell) or an argv list (run
     directly). ``python`` is a ``module:callable`` reference.
+
+    ``capture`` turns the standard output of a shell step into the task's
+    output. ``produces`` lists files the step has to leave behind.
+    ``background`` makes the step a helper process that stays until the tasks
+    that need it have ended (see :class:`Ready`).
     """
 
     id: str
@@ -144,6 +184,10 @@ class Task:
     cwd: str | None = None
     description: str = ""
     trigger: str = TriggerRule.ALL_SUCCESS
+    capture: str | None = None
+    produces: tuple[str, ...] = ()
+    background: bool = False
+    ready: Ready | None = None
 
     @property
     def kind(self) -> str:

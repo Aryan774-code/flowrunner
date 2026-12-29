@@ -15,6 +15,7 @@ scheduler works. It is not a replacement for Airflow, Prefect or Dagster.
 | --- | --- |
 | [Tutorial](docs/tutorial.md) | a five-minute walk-through with the bundled examples |
 | [Reference](docs/reference.md) | every command, option, workflow key, state and exit code |
+| [Integration](docs/integration.md) | the JSON output and exit codes other programs can rely on; workflows that run other programs |
 | [Troubleshooting](docs/troubleshooting.md) | common errors and what to do |
 | [Architecture](docs/architecture.md) | modules, design decisions, platform differences |
 | [SECURITY.md](SECURITY.md) | how to report a problem; what is and is not protected |
@@ -51,6 +52,13 @@ YAML file, one command, one SQLite file.
   killed at once, without warning**; see
   [Stopping tasks](docs/reference.md#stopping-tasks).
 - `flowrunner prune` to delete old runs and their logs.
+- Runs other programs: `capture: json` makes a shell step's output the task's
+  output, `${{ tasks.scrape.output.items }}` passes a field on, `produces`
+  fails a step that did not write its file, and `background: true` keeps a
+  helper process (a local server, say) for the tasks that need it and stops
+  it afterwards, also on failure and Ctrl+C.
+- Can be run by other programs: `--json`, documented exit codes and
+  `run_workflow()`. See [integration](docs/integration.md).
 
 ## Install
 
@@ -67,7 +75,7 @@ install the file:
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install flowrunner-0.3.0-py3-none-any.whl
+pip install flowrunner-0.4.0-py3-none-any.whl
 flowrunner --version
 ```
 
@@ -84,18 +92,17 @@ source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 ```
 
-`[dev]` adds the tools the project is checked with: pytest, pytest-cov,
-hypothesis, ruff, mypy, build and twine. `python -m flowrunner` does the same
-as the `flowrunner` command.
+`[dev]` adds pytest, pytest-cov, hypothesis, ruff, mypy, build and twine.
+`python -m flowrunner` does the same as the `flowrunner` command.
 
 ## Quick start
 
 The repository ships three example workflows that use only Python steps and the
 standard library, so they run the same way on every platform and need no
-network access. The output below was captured from real runs on Linux with
-Python 3.12; run ids, times and durations will differ on your machine. The
-[tutorial](docs/tutorial.md) goes further: logs, trigger rules, scheduling
-and pruning.
+network access, and a fourth that drives stand-in command-line programs
+([integration](docs/integration.md)). The output below was captured from real
+runs on Linux with Python 3.12; run ids, times and durations will differ. The
+[tutorial](docs/tutorial.md) goes further: logs, trigger rules, scheduling and pruning.
 
 ```console
 $ flowrunner validate examples/etl_pipeline.yml
@@ -178,21 +185,16 @@ Run 20261229-033814-ff51e3: success (5 success) in 0.11s
 name: nightly_report
 params:
   rows: 200                           # override with --param rows=50
-schedule:
-  cron: "0 6 * * MON-FRI"             # used by `flowrunner schedule`
-
 tasks:
   extract:
     python: mypackage.steps:extract   # module:callable, returns a JSON value
     args: {limit: 100}
     retries: 3
     timeout: 120
-
   notify:
     needs: extract
     shell: [python, notify.py, --ok]  # a list runs without a shell
     when: params.rows > 0 and tasks.extract.output.count > 0
-
   cleanup:
     needs: notify
     trigger: always                   # runs even if something above failed
@@ -206,18 +208,25 @@ resume are in the [reference](docs/reference.md).
 
 | Command | Purpose | Exit code |
 | --- | --- | --- |
-| `flowrunner validate FILE` | check a workflow, print the execution plan | 0 valid, 2 invalid |
-| `flowrunner run FILE [-p K=V] [--max-parallel N] [-q]` | run once | 0 success, 1 failed |
-| `flowrunner resume RUN_ID [-p K=V]` | continue a failed or interrupted run | 0 success, 1 failed, 2 if it is still being executed |
+| `flowrunner validate FILE [--json]` | check a workflow, print the execution plan | 0 valid, 2 invalid |
+| `flowrunner run FILE [-p K=V] [--max-parallel N] [-q] [--json]` | run once | 0 success, 1 failed |
+| `flowrunner resume RUN_ID [-p K=V] [--json]` | continue a failed or interrupted run | 0 success, 1 failed, 2 if it is still being executed |
 | `flowrunner status [RUN_ID] [--json] [-n N]` | list runs or show one run | 0 |
 | `flowrunner logs RUN_ID [TASK] [--attempt N]` | print the output of every task, or of one | 0 |
 | `flowrunner schedule FILE [--every 5m \| --cron EXPR] [--max-runs N]` | run repeatedly in the foreground | 0 if every run succeeded |
-| `flowrunner prune (--keep N \| --older-than AGE) [--dry-run]` | delete old runs and their logs | 0 |
+| `flowrunner prune (--keep N \| --older-than AGE) [--dry-run] [--json]` | delete old runs and their logs | 0 |
 
 Usage errors, unknown runs and unknown tasks exit with 2, an interrupted
-command (Ctrl+C, SIGTERM or SIGHUP) with 130. State lives in `./.flowrunner`;
-change it with `--state-dir` or `FLOWRUNNER_HOME`. All options are in the
-[reference](docs/reference.md#commands).
+command (Ctrl+C, SIGTERM, SIGHUP, Ctrl+Break on Windows) with 130. State lives
+in `./.flowrunner`; change it with `--state-dir` or `FLOWRUNNER_HOME`. All
+options are in the [reference](docs/reference.md#commands).
+
+## Stability
+
+flowrunner stays at 0.x; there is no 1.0 promise. Within 0.4.x the JSON
+shapes and exit codes in [docs/integration.md](docs/integration.md) will not
+change, apart from new fields. Everything else may change in any release: text
+output, workflow keys, the state directory, events and other Python names.
 
 ## Measured: crash recovery
 
@@ -242,7 +251,7 @@ SIGKILL, so no clean-up code runs.
 In all, 258 of 258 kill points ended in the same state as the uninterrupted run.
 
 One run of the harness on Linux (Python 3.12, Intel Core Ultra 9 185H),
-version 0.3.0. The counts were the same before this version's fixes: no kill
+version 0.3.0, repeated with the same counts on 0.4.0. They were also the same before the fixes of 0.3.0: no kill
 point failed, so none of the fixes came out of these numbers. One related bug
 was found by reading the code while the harness was written (a half-written
 line in `events.jsonl` after a kill, see the changelog).
@@ -258,6 +267,7 @@ What this does and does not show:
   machine: durability across a power cut rests on SQLite and was not tested.
 - Tasks a killed runner leaves behind keep running; the harness waits for
   them. flowrunner does not stop them, see [Limitations](#limitations).
+- The harness workflow has no helper process (`background: true`).
 - Linux only for the full numbers. CI runs a sample of the kill points on
   every platform and all of them on one Linux job.
 
@@ -270,14 +280,13 @@ Reproduce with `python tests/crash_harness.py` (about seven minutes).
 the example-based tests there are property tests (hypothesis) for cron,
 intervals, the dependency graph, the `when` evaluator and parameter names, a
 test that runs the commands of this page and of the tutorial and compares
-their output, and one that fails when a command-line option is missing from
-the reference.
+their output, one that fails when a command-line option is missing from the
+reference, and one that checks real `--json` output against the documented shapes.
 
 GitHub Actions runs the tests on Ubuntu with Python 3.11 to 3.14, on Windows
-and on macOS, with a coverage floor on Linux, plus ruff, mypy and a package
-build. The macOS job is allowed to fail, because GitHub has repeatedly
-cancelled it for lack of runners; no macOS run has completed yet, so macOS
-support rests on code review, not on a green run.
+and on macOS, with a coverage floor on Linux, plus ruff, mypy and a build.
+The macOS job may fail, because GitHub has repeatedly cancelled it for lack of
+runners; no macOS run has completed yet, so macOS rests on code review.
 
 ## Limitations
 
@@ -285,14 +294,18 @@ support rests on code review, not on a green run.
   web interface, no daemon. The scheduler runs in the foreground; use the
   operating system's service manager if it has to survive a reboot. Runs
   missed while it was not running are not made up for.
-- **Windows kills tasks at once.** There is no SIGTERM, no `grace_period` and
-  no clean-up of background processes there. Ctrl+C has no automated test on
-  Windows.
+- **Windows kills tasks and helper processes at once.** There is no SIGTERM,
+  no `grace_period` and no clean-up of processes a step leaves behind there.
+  A test sends Ctrl+Break from another process on Windows; Ctrl+C typed at a
+  console has no automated test.
 - **The lock covers engines, not orphans.** If flowrunner itself is killed
-  outright (`kill -9`), the lock is released at once, but tasks it had started
-  may keep running. `status` shows such a run as `interrupted`; check for the
-  tasks before resuming. The lock also relies on working file locks, which
-  some network file systems do not provide.
+  outright (`kill -9`, or `terminate()` on Windows), the lock is released at
+  once, but tasks and helper processes it had started keep running, and a
+  helper may still hold its port. `status` shows such a run as `interrupted`;
+  stop what is left before resuming. The lock also relies on working file
+  locks, which some network file systems do not provide.
+- **Helper processes are not supervised.** One that dies is not restarted, and
+  `ready: {port: ...}` cannot tell it from another program on that port.
 - **A resume repeats what was running**, so steps should be safe to repeat.
   It keeps successful tasks: if a clean-up task removes something an earlier,
   successful task created, that task is not repeated.

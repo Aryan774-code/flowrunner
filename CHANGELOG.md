@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.4.0 - 2026-12-29
+
+A release about working with other programs: a workflow can now drive
+command-line tools properly, and flowrunner itself can be driven by a program
+that reads JSON. Nothing changes for a workflow file that does not use the new
+keys, with the exceptions listed first.
+
+### Changes you may notice
+
+- **`${{` is now special** in `shell`, in a task's `env`, in `cwd` and in the
+  new `produces` and `ready`. A file that contains it there is checked as a
+  placeholder, and `validate` rejects one that is not a reference such as
+  `${{ params.name }}`. Write `$${{` for a literal `${{`.
+- **Every object of `status --json` has a new field, `"schema_version": 1`.**
+  The list is still a list and the other fields are unchanged.
+- **Ctrl+Break on Windows** stops a run the way Ctrl+C does (tasks stopped,
+  run recorded as failed, exit code 130). It used to end flowrunner on the
+  spot.
+- **`flowrunner.cli._run_as_dict` and `_is_interrupted`** moved to
+  `flowrunner.api` as `run_report` and `is_interrupted`. They were private.
+
+### Added
+
+- **`capture: json` / `capture: text`** on a shell step: its standard output
+  becomes the task's output, as the return value of a Python step does.
+  Standard error still goes to the log. Output that is empty, not JSON, not
+  UTF-8 or larger than 16 MiB fails the task.
+- **Placeholders**: `${{ params.NAME }}` and `${{ tasks.ID.output.FIELD }}`
+  are filled in when a task starts. A placeholder without a value fails the
+  task instead of leaving a hole in the command, and `validate` rejects one
+  that reads a task which is not upstream.
+- **`produces`**: files a step has to leave behind. A missing one fails the
+  task with `expected output file is missing: PATH`.
+- **Helper processes**: `background: true` starts a command and leaves it
+  running; `ready` (`port`, `file` or `log`, with a `timeout`) says when the
+  tasks that need it may start. It is stopped when those tasks have ended and
+  at the latest when the run ends: after a failure, on Ctrl+C, SIGTERM and
+  SIGHUP, and on Ctrl+Break on Windows. A resume starts it again if a task
+  below it runs. This is not a daemon: a helper never outlives its run,
+  unless flowrunner itself is killed outright.
+- **`--json`** on `run`, `resume`, `validate` and `prune`, next to the one
+  `status` had: one JSON document on standard output, progress and errors on
+  standard error. `run --json` also prints the report when the run was
+  interrupted, so the caller knows what to resume.
+- **`docs/integration.md`**: the JSON shapes with `schema_version`, the exit
+  codes, how to stop a run from another program, and the keys above. A test
+  checks real output against the page.
+- **`run_workflow`, `resume_run` and `get_run`**, importable from
+  `flowrunner`, return the same report as `--json`.
+- **`examples/multi_tool.yml`** with four stand-in programs in
+  `examples/tools/`: a helper process, captured JSON passed on as arguments,
+  expected output files. It needs no network; the helper listens on
+  127.0.0.1 only.
+- Events `helper_started` and `helper_stopped`; the file
+  `runs/<run-id>/<task>.stdout` for a task with `capture`.
+
+### Not built
+
+- Nothing watches a helper process while it runs, and nothing stops one that
+  a killed flowrunner left behind. Both are described under Limitations in
+  the README.
+- `logs` and `schedule` have no JSON mode.
+
 ## 0.3.0 - 2026-12-29
 
 A release about proof: a review of 0.2.0, a crash recovery harness, property

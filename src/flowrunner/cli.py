@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from flowrunner import __version__
+from flowrunner.api import INTERRUPTED, SCHEMA_VERSION, is_interrupted, run_report
 from flowrunner.dag import execution_levels
 from flowrunner.engine import DEFAULT_MAX_PARALLEL, Engine, RunSummary
 from flowrunner.errors import FlowrunnerError, RunLockedError, WorkflowError
@@ -27,15 +28,12 @@ from flowrunner.locks import RunLock, is_locked
 from flowrunner.logs import attempt_sections, read_log, task_log_path
 from flowrunner.models import Status, param_name_problems
 from flowrunner.schedule import Scheduler, make_trigger, parse_interval
-from flowrunner.store import RunRecord, Store, TaskRecord
+from flowrunner.store import Store, TaskRecord
 
 EXIT_OK = 0
 EXIT_RUN_FAILED = 1
 EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
-
-#: Shown by ``status`` for a run the database calls running while nobody executes it.
-INTERRUPTED = "interrupted"
 
 
 def _state_dir(args: argparse.Namespace) -> Path:
@@ -109,11 +107,16 @@ def _terminate_like_ctrl_c() -> Iterator[None]:
     Tasks run in process groups of their own. If the engine simply died, as it
     does by default, they would carry on without anybody recording the result.
     Signals that are ignored (``nohup``) stay ignored.
+
+    SIGBREAK is Ctrl+Break on Windows. It is also the one signal another
+    program can send there to stop a run it started (``CTRL_BREAK_EVENT`` to a
+    process created with ``CREATE_NEW_PROCESS_GROUP``); ``terminate()`` kills
+    without warning on Windows.
     """
     changed = []
     if threading.current_thread() is threading.main_thread():
-        for name in ("SIGTERM", "SIGHUP"):
-            number = getattr(signal, name, None)  # there is no SIGHUP on Windows
+        for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+            number = getattr(signal, name, None)  # no SIGHUP on Windows, SIGBREAK only there
             if number is not None and signal.getsignal(number) == signal.SIG_DFL:
                 signal.signal(number, signal.default_int_handler)
                 changed.append(number)
@@ -127,11 +130,47 @@ def _terminate_like_ctrl_c() -> Iterator[None]:
 # -- commands ---------------------------------------------------------------
 
 
+def _print_json(data: Any) -> None:
+    """Write one JSON document to standard output: the only thing a ``--json`` command prints there."""
+    print(json.dumps(data, indent=2))
+    sys.stdout.flush()
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     """Validate a workflow file and print its execution plan."""
-    workflow = load_workflow(args.workflow)
+    try:
+        workflow = load_workflow(args.workflow)
+    except WorkflowError as exc:
+        if args.json:  # the problems as data too; the message still goes to stderr
+            _print_json({"schema_version": SCHEMA_VERSION, "valid": False, "path": str(args.workflow),
+                         "problems": exc.problems})
+        raise
     levels = execution_levels(workflow.graph)
     parallel = workflow.max_parallel or DEFAULT_MAX_PARALLEL
+    if args.json:
+        _print_json({
+            "schema_version": SCHEMA_VERSION,
+            "valid": True,
+            "path": str(workflow.path),
+            "workflow": workflow.name,
+            "max_parallel": parallel,
+            "schedule": workflow.schedule,
+            "params": workflow.params,
+            "levels": levels,
+            "tasks": [
+                {
+                    "id": task.id,
+                    "kind": task.kind,
+                    "needs": list(task.needs),
+                    "trigger": task.trigger,
+                    "background": task.background,
+                    "capture": task.capture,
+                    "produces": list(task.produces),
+                }
+                for task in workflow.tasks.values()
+            ],
+        })
+        return EXIT_OK
     print(f"OK: {workflow.name} ({args.workflow})")
     print(f"  {len(workflow.tasks)} task(s) in {len(levels)} level(s), max_parallel={parallel}")
     for index, level in enumerate(levels, start=1):
@@ -142,67 +181,47 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _console(args: argparse.Namespace) -> Any:
+    """Where per-task progress goes: stdout, stderr with ``--json``, nowhere with ``--quiet``."""
+    if args.quiet:
+        return None
+    return sys.stderr if getattr(args, "json", False) else sys.stdout
+
+
+def _execute(args: argparse.Namespace, store: Store, engine: Engine, start: Any) -> int:
+    """Run ``start`` (a run or a resume) and print its result as text or JSON.
+
+    With ``--json`` the run report is also printed when the run was
+    interrupted, so that the caller learns the id of the run it can resume.
+    """
+    try:
+        summary: RunSummary = start()
+    except KeyboardInterrupt:
+        if args.json and engine.last_run_id is not None:
+            _print_json(run_report(store, store.get_run(engine.last_run_id), _state_dir(args)))
+        raise
+    if args.json:
+        _print_json(run_report(store, store.get_run(summary.run_id), _state_dir(args)))
+    else:
+        _print_summary(summary)
+    return EXIT_OK if summary.ok else EXIT_RUN_FAILED
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Run a workflow once."""
     workflow = load_workflow(args.workflow)
     params = parse_params(args.param)
     with _open_store(args) as store:
-        engine = Engine(store, _state_dir(args), console=None if args.quiet else sys.stdout,
-                        max_parallel=args.max_parallel)
-        summary = engine.run(workflow, params)
-    _print_summary(summary)
-    return EXIT_OK if summary.ok else EXIT_RUN_FAILED
+        engine = Engine(store, _state_dir(args), console=_console(args), max_parallel=args.max_parallel)
+        return _execute(args, store, engine, lambda: engine.run(workflow, params))
 
 
 def cmd_resume(args: argparse.Namespace) -> int:
     """Resume a failed or interrupted run."""
     params = parse_params(args.param)
     with _open_store(args) as store:
-        engine = Engine(store, _state_dir(args), console=None if args.quiet else sys.stdout,
-                        max_parallel=args.max_parallel)
-        summary = engine.resume(args.run_id, params=params)
-    _print_summary(summary)
-    return EXIT_OK if summary.ok else EXIT_RUN_FAILED
-
-
-def _is_interrupted(state_dir: Path, run: RunRecord) -> bool:
-    """Tell whether a run that looks unfinished has lost its runner.
-
-    A runner that is killed outright cannot record that. The run lock goes
-    away with the process, though, so "unfinished and not locked" means that
-    nobody is working on the run any more.
-    """
-    if run.status not in (Status.RUNNING, Status.PENDING):
-        return False
-    return not is_locked(state_dir / "runs" / run.id / "run.lock")
-
-
-def _run_as_dict(store: Store, run: RunRecord, state_dir: Path) -> dict[str, Any]:
-    tasks = store.get_tasks(run.id)
-    interrupted = _is_interrupted(state_dir, run)
-    return {
-        "id": run.id,
-        "workflow": run.workflow_name,
-        "workflow_path": run.workflow_path,
-        "status": INTERRUPTED if interrupted else run.status,
-        "params": run.params,
-        "created_at": run.created_at,
-        "started_at": run.started_at,
-        "finished_at": run.finished_at,
-        "resumes": run.resumes,
-        "tasks": [
-            {
-                "id": task.task_id,
-                "status": INTERRUPTED if interrupted and task.status == Status.RUNNING else task.status,
-                "attempts": task.attempts,
-                "exit_code": task.exit_code,
-                "duration": task.duration,
-                "error": task.error,
-                "output": task.output,
-            }
-            for task in tasks
-        ],
-    }
+        engine = Engine(store, _state_dir(args), console=_console(args), max_parallel=args.max_parallel)
+        return _execute(args, store, engine, lambda: engine.resume(args.run_id, params=params))
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -217,7 +236,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     with _open_store(args) as store:
         if args.run_id:
             run = store.get_run(args.run_id)
-            detail = _run_as_dict(store, run, state_dir)
+            detail = run_report(store, run, state_dir)
             if args.json:
                 print(json.dumps(detail, indent=2))
                 return EXIT_OK
@@ -244,7 +263,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
         runs = store.list_runs(args.limit)
         if args.json:
-            print(json.dumps([_run_as_dict(store, run, state_dir) for run in runs], indent=2))
+            print(json.dumps([run_report(store, run, state_dir) for run in runs], indent=2))
             return EXIT_OK
         if not runs:
             print(f"No runs recorded in {state_dir}.")
@@ -256,7 +275,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             rows.append([
                 run.id,
                 run.workflow_name,
-                INTERRUPTED if _is_interrupted(state_dir, run) else run.status,
+                INTERRUPTED if is_interrupted(state_dir, run) else run.status,
                 _short_time(run.created_at),
                 f"{done}/{sum(counts.values())} done, {counts[Status.FAILED]} failed",
             ])
@@ -376,7 +395,11 @@ def cmd_prune(args: argparse.Namespace) -> int:
     """Delete old runs: their rows in the database and their log directories."""
     state_dir = _state_dir(args)
     if not (state_dir / "flowrunner.db").exists():
-        print(f"No runs recorded in {state_dir}.")
+        if args.json:
+            _print_json({"schema_version": SCHEMA_VERSION, "dry_run": args.dry_run, "removed": [], "skipped": [],
+                         "kept": 0, "problems": []})
+        else:
+            print(f"No runs recorded in {state_dir}.")
         return EXIT_OK
     cutoff = None
     if args.older_than is not None:
@@ -423,11 +446,15 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 problems.append(f"{run_dir}: {exc.strerror or exc}")
 
     verb = "Would remove" if args.dry_run else "Removed"
-    print(f"{verb} {len(removed)} run(s); {len(runs) - len(removed)} kept.")
-    for run_id in removed:
-        print(f"  {run_id}")
-    if skipped:
-        print(f"Skipped {len(skipped)} run(s) that are being executed: {', '.join(skipped)}")
+    if args.json:
+        _print_json({"schema_version": SCHEMA_VERSION, "dry_run": args.dry_run, "removed": removed,
+                     "skipped": skipped, "kept": len(runs) - len(removed), "problems": problems})
+    else:
+        print(f"{verb} {len(removed)} run(s); {len(runs) - len(removed)} kept.")
+        for run_id in removed:
+            print(f"  {run_id}")
+        if skipped:
+            print(f"Skipped {len(skipped)} run(s) that are being executed: {', '.join(skipped)}")
     for problem in problems:
         print(f"warning: could not remove {problem}", file=sys.stderr)
     return EXIT_OK
@@ -480,15 +507,20 @@ def build_parser() -> argparse.ArgumentParser:
                            help="maximum number of tasks running at once")
     execution.add_argument("-q", "--quiet", action="store_true", help="do not print per-task progress")
 
+    as_json = argparse.ArgumentParser(add_help=False)
+    as_json.add_argument("--json", action="store_true",
+                         help="print the result as JSON on standard output; everything else goes to standard error")
+
     parser = argparse.ArgumentParser(prog="flowrunner", description="A lightweight YAML workflow automation engine.")
     parser.add_argument("--version", action="version", version=f"flowrunner {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    validate = commands.add_parser("validate", help="check a workflow file and print its execution plan")
+    validate = commands.add_parser("validate", parents=[as_json],
+                                   help="check a workflow file and print its execution plan")
     validate.add_argument("workflow", help="path to a workflow YAML file")
     validate.set_defaults(handler=cmd_validate)
 
-    run = commands.add_parser("run", parents=[common, execution], help="run a workflow once")
+    run = commands.add_parser("run", parents=[common, execution, as_json], help="run a workflow once")
     run.add_argument("workflow", help="path to a workflow YAML file")
     run.set_defaults(handler=cmd_run)
 
@@ -506,7 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="only attempt N, counted since the task was last run or resumed (default: all attempts)")
     logs.set_defaults(handler=cmd_logs)
 
-    resume = commands.add_parser("resume", parents=[common, execution],
+    resume = commands.add_parser("resume", parents=[common, execution, as_json],
                                  help="continue a failed run from the tasks that did not succeed")
     resume.add_argument("run_id", help="run id (or unique prefix) to resume")
     resume.set_defaults(handler=cmd_resume)
@@ -521,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="stop after N runs (default: run until interrupted)")
     schedule.set_defaults(handler=cmd_schedule)
 
-    prune = commands.add_parser("prune", parents=[common],
+    prune = commands.add_parser("prune", parents=[common, as_json],
                                 help="delete old runs and their logs; runs that are being executed are kept")
     which = prune.add_mutually_exclusive_group(required=True)
     which.add_argument("--keep", type=_non_negative_int, metavar="N", help="keep the N newest runs, delete the rest")

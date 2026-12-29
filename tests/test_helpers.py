@@ -1,0 +1,581 @@
+"""Helper processes: ``background: true`` tasks that stay while other tasks need them.
+
+The helper in these tests is a small TCP server on 127.0.0.1. Whether it is
+running is decided by connecting to its port, which works the same way on
+Linux, macOS and Windows; nothing here looks at process ids.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import Project
+from flowrunner import engine as engine_module
+from flowrunner.engine import _Helpers
+from flowrunner.errors import WorkflowError
+from flowrunner.executor import start_helper
+from flowrunner.loader import parse_workflow
+from flowrunner.logs import EventLog
+from flowrunner.models import Ready, Status, Task
+
+# Listens on 127.0.0.1 (port 0: any free port), says so, and accepts connections until stopped.
+SERVER = '''
+import os, socket, sys, time
+from pathlib import Path
+
+time.sleep(float(os.environ.get("START_DELAY", "0")))
+server = socket.socket()
+server.bind(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 0))
+server.listen()
+port = server.getsockname()[1]
+with open("starts", "a") as handle:
+    handle.write("x")
+Path("server.port").write_text(str(port))
+print(f"listening on {port}", flush=True)
+if os.environ.get("EXIT_AFTER"):
+    time.sleep(float(os.environ["EXIT_AFTER"]))
+    sys.exit(0)
+while True:
+    connection, _ = server.accept()
+    connection.close()
+'''
+
+# Succeeds only if something listens on the port given as the first argument.
+USE = '''
+import socket, sys, time
+from pathlib import Path
+
+socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10).close()
+Path("use.done").write_text("x")
+if len(sys.argv) > 2 and not Path(sys.argv[2]).exists():
+    sys.exit(f"{sys.argv[2]} is missing")
+'''
+
+# Waits until `use` is done, then succeeds only if the port in server.port closes within 20 seconds.
+WATCH = '''
+import socket, sys, time
+from pathlib import Path
+
+deadline = time.monotonic() + 30
+while not Path("use.done").exists():
+    if time.monotonic() > deadline:
+        sys.exit("use never finished")
+    time.sleep(0.02)
+port = int(Path("server.port").read_text())
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        sys.exit(0)
+    time.sleep(0.05)
+sys.exit("the helper is still listening")
+'''
+
+PY = {"py": sys.executable}
+LISTENING = "listening on (?P<port>[0-9]+)"
+
+
+@pytest.fixture
+def served(project: Project) -> Project:
+    for name, code in (("server.py", SERVER), ("use.py", USE), ("watch.py", WATCH)):
+        (project.root / name).write_text(code, encoding="utf-8")
+    return project
+
+
+def is_open(port: int) -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return False
+    return True
+
+
+def wait_for(condition: Callable[[], bool], what: str, seconds: float = 30.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.02)
+
+
+def assert_closed(project: Project) -> int:
+    """The server of this project must not listen any more. Return the port it had."""
+    port = int((project.root / "server.port").read_text())
+    wait_for(lambda: not is_open(port), "the helper's port to close", seconds=10)
+    return port
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def helper_events(project: Project, run_id: str) -> list[dict[str, Any]]:
+    return [event for event in project.events(run_id) if event["event"].startswith("helper_")]
+
+
+def test_a_helper_serves_the_tasks_below_it_and_is_stopped_afterwards(served: Project) -> None:
+    summary = served.run(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          use:
+            needs: server
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}"]
+          again:
+            needs: use
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}"]
+        """,
+        PY,
+    )
+    assert summary.ok, served.tasks(summary.run_id)
+    port = assert_closed(served)
+    record = served.tasks(summary.run_id)["server"]
+    assert (record.status, record.output, record.exit_code, record.attempts) == (
+        Status.SUCCESS, {"port": str(port)}, None, 1)
+    started, stopped = helper_events(served, summary.run_id)
+    assert (started["event"], started["task"], started["level"]) == ("helper_started", "server", "info")
+    assert isinstance(started["pid"], int) and stopped["pid"] == started["pid"]
+    assert (stopped["event"], stopped["ended_early"], stopped["level"]) == ("helper_stopped", False, "info")
+    names = [event["event"] for event in served.events(summary.run_id)]
+    assert names.index("helper_stopped") < names.index("run_finished")
+    assert "listening on" in served.task_log(summary.run_id, "server")
+
+
+def test_ready_can_wait_for_a_port(served: Project) -> None:
+    port = free_port()
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", server.py, "${{ params.port }}"]
+            env: {START_DELAY: "0.5"}
+            background: true
+            ready: {port: "${{ params.port }}", timeout: 30}
+          use:
+            needs: server
+            shell: ["${{ params.py }}", use.py, "${{ params.port }}"]
+        """,
+        {**PY, "port": port},
+    )
+    assert summary.ok, served.tasks(summary.run_id)
+    assert served.tasks(summary.run_id)["server"].output is None
+    assert assert_closed(served) == port
+
+
+def test_ready_can_wait_for_a_file_or_for_nothing(served: Project) -> None:
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", server.py]
+            env: {START_DELAY: "0.3"}
+            background: true
+            ready: {file: server.port}
+          use:
+            needs: server
+            shell: ["${{ params.py }}", "-c", "import subprocess, sys; sys.exit(subprocess.call([sys.executable, 'use.py', open('server.port').read()]))"]
+          no_check:
+            shell: ["${{ params.py }}", "-c", "import time; time.sleep(60)"]
+            background: true
+        """,
+        PY,
+    )
+    assert summary.tasks == {"server": Status.SUCCESS, "use": Status.SUCCESS, "no_check": Status.SUCCESS}
+    assert_closed(served)
+    stopped = [event["task"] for event in helper_events(served, summary.run_id) if event["event"] == "helper_stopped"]
+    assert sorted(stopped) == ["no_check", "server"]
+
+
+def test_a_helper_is_stopped_when_a_task_fails(served: Project) -> None:
+    summary = served.run(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          use:
+            needs: server
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}", missing-file]
+          never:
+            needs: use
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}"]
+        """,
+        PY,
+    )
+    assert summary.tasks == {"server": Status.SUCCESS, "use": Status.FAILED, "never": Status.UPSTREAM_FAILED}
+    assert_closed(served)
+    assert [event["event"] for event in helper_events(served, summary.run_id)] == ["helper_started", "helper_stopped"]
+
+
+def test_a_helper_is_stopped_as_soon_as_nothing_below_it_is_left(served: Project) -> None:
+    """`watch` is not below the helper; it only succeeds if the helper goes away while the run goes on."""
+    summary = served.run(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          use:
+            needs: server
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}"]
+          watch:
+            shell: ["${{{{ params.py }}}}", watch.py]
+        """,
+        PY,
+    )
+    assert summary.ok, served.tasks(summary.run_id)
+    names = [(event["event"], event.get("task")) for event in served.events(summary.run_id)]
+    assert names.index(("helper_stopped", "server")) < names.index(("task_succeeded", "watch"))
+
+
+def test_a_helper_nothing_depends_on_stays_until_the_run_ends(served: Project) -> None:
+    summary = served.run(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          unrelated:
+            shell: ["${{{{ params.py }}}}", "-c", "import subprocess, sys, time; time.sleep(0.5); sys.exit(subprocess.call([sys.executable, 'use.py', open('server.port').read()]))"]
+            retries: 20
+            retry_delay: 0.1
+        """,
+        PY,
+    )
+    assert summary.ok, served.tasks(summary.run_id)
+    names = [(event["event"], event.get("task")) for event in served.events(summary.run_id)]
+    assert names.index(("task_succeeded", "unrelated")) < names.index(("helper_stopped", "server"))
+    assert_closed(served)
+
+
+def test_a_helper_that_ends_before_it_is_ready_fails_and_is_retried(served: Project) -> None:
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", "-c", "import sys; print('cannot bind'); sys.exit(4)"]
+            background: true
+            ready: {log: never, timeout: 30}
+            retries: 1
+            retry_delay: 0
+          use:
+            needs: server
+            shell: ["${{ params.py }}", use.py, "1"]
+        """,
+        PY,
+    )
+    record = served.tasks(summary.run_id)["server"]
+    assert summary.tasks == {"server": Status.FAILED, "use": Status.UPSTREAM_FAILED}
+    assert record.error == "helper process ended before it was ready (exit code 4): cannot bind"
+    assert (record.attempts, record.exit_code) == (2, 4)
+    assert helper_events(served, summary.run_id) == []
+
+
+def test_a_helper_that_does_not_become_ready_in_time_is_stopped(served: Project) -> None:
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", server.py]
+            background: true
+            ready: {file: never.txt, timeout: 5}
+        """,
+        PY,
+    )
+    record = served.tasks(summary.run_id)["server"]
+    assert record.status == Status.FAILED
+    assert record.error == "helper process was not ready after 5s (waiting for file never.txt)"
+    assert_closed(served)
+
+
+def test_a_helper_that_ended_by_itself_is_reported(served: Project) -> None:
+    summary = served.run(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            env: {{EXIT_AFTER: "2"}}
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          slow:
+            needs: server
+            shell: ["${{{{ params.py }}}}", "-c", "import time; time.sleep(5)"]
+        """,
+        PY,
+    )
+    assert summary.ok  # the helper task had succeeded; what needs it decides the run
+    stopped = helper_events(served, summary.run_id)[-1]
+    assert (stopped["event"], stopped["ended_early"], stopped["level"], stopped["exit_code"]) == (
+        "helper_stopped", True, "warning", 0)
+    assert "had already ended by itself" in stopped["message"]
+
+
+def test_a_port_placeholder_has_to_give_a_port_number(served: Project) -> None:
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", server.py]
+            background: true
+            ready: {port: "${{ params.port }}"}
+        """,
+        {**PY, "port": "eighty"},
+    )
+    record = served.tasks(summary.run_id)["server"]
+    assert record.status == Status.FAILED and not (served.root / "starts").exists()
+    assert record.error == "ready: port ${{ params.port }} gave 'eighty', expected a number from 1 to 65535"
+
+
+# -- resume ----------------------------------------------------------------------------
+
+
+def test_a_resume_starts_the_helper_again_for_the_tasks_that_run(served: Project) -> None:
+    workflow = served.load(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          use:
+            needs: server
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}", go]
+        """
+    )
+    engine = served.engine()
+    first = engine.run(workflow, PY)
+    assert first.tasks == {"server": Status.SUCCESS, "use": Status.FAILED}
+    first_port = assert_closed(served)
+
+    (served.root / "go").write_text("x", encoding="utf-8")
+    second = engine.resume(first.run_id)
+    assert second.ok, served.tasks(first.run_id)
+    assert (served.root / "starts").read_text() == "xx"
+    assert_closed(served)
+    resumed = next(event for event in served.events(first.run_id) if event["event"] == "run_resumed")
+    assert sorted(resumed["rerun"]) == ["server", "use"]
+    assert [event["event"] for event in helper_events(served, first.run_id)] == [
+        "helper_started", "helper_stopped", "helper_started", "helper_stopped"]
+    assert isinstance(first_port, int)
+
+
+def test_a_resume_leaves_a_helper_alone_that_nothing_needs_any_more(served: Project) -> None:
+    workflow = served.load(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          use:
+            needs: server
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}"]
+          unrelated:
+            shell: ["${{{{ params.py }}}}", "-c", "import pathlib, sys; sys.exit(not pathlib.Path('go').exists())"]
+        """
+    )
+    engine = served.engine()
+    first = engine.run(workflow, PY)
+    assert first.tasks == {"server": Status.SUCCESS, "use": Status.SUCCESS, "unrelated": Status.FAILED}
+    (served.root / "go").write_text("x", encoding="utf-8")
+    assert engine.resume(first.run_id).ok
+    assert (served.root / "starts").read_text() == "x"
+    assert len(helper_events(served, first.run_id)) == 2
+
+
+def test_a_resume_starts_the_helper_for_a_kept_task_that_is_run_again(served: Project) -> None:
+    """`use` succeeded, but `optional` above it was skipped and runs now, so `use` is repeated."""
+    workflow = served.load(
+        f"""
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          optional:
+            when: params.go
+            shell: ["${{{{ params.py }}}}", "-c", "pass"]
+          use:
+            needs: [server, optional]
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}"]
+          gate:
+            shell: ["${{{{ params.py }}}}", "-c", "import sys; sys.exit(sys.argv[1] != 'true')", "${{{{ params.go }}}}"]
+        """
+    )
+    engine = served.engine()
+    first = engine.run(workflow, {**PY, "go": False})
+    assert first.tasks == {"server": Status.SUCCESS, "optional": Status.SKIPPED, "use": Status.SUCCESS,
+                           "gate": Status.FAILED}
+    second = engine.resume(first.run_id, params={"go": True})
+    assert second.ok, served.tasks(first.run_id)
+    assert (served.root / "starts").read_text() == "xx"
+    reset = [event for event in served.events(first.run_id) if event["event"] == "tasks_reset"]
+    assert [event["rerun"] for event in reset] == [["use"]]
+    assert_closed(served)
+
+
+# -- interrupting ------------------------------------------------------------------------
+
+HOLD_WORKFLOW = f"""
+tasks:
+  server:
+    shell: ["${{{{ params.py }}}}", server.py]
+    background: true
+    ready: {{log: '{LISTENING}'}}
+  hold:
+    needs: server
+    shell: ["${{{{ params.py }}}}", "-c", "import pathlib, time; pathlib.Path('holding').write_text('x'); [time.sleep(0.02) for _ in iter(lambda: pathlib.Path('release').exists(), True)]", "${{{{ tasks.server.output.port }}}}"]
+    timeout: 120
+"""
+
+if os.name == "nt":
+    # The only signal one Windows process can send another without killing it outright.
+    STOP_SIGNALS = ["CTRL_BREAK_EVENT"]
+else:
+    STOP_SIGNALS = ["SIGINT", "SIGTERM"]
+
+
+@pytest.mark.parametrize("name", STOP_SIGNALS)
+def test_interrupting_a_run_stops_its_helper_and_resume_starts_it_again(served: Project, name: str) -> None:
+    served.write(HOLD_WORKFLOW)
+    # SIGINT is ignored in processes started from a background shell job; undo that.
+    code = ("import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler);"
+            "from flowrunner.cli import main; sys.exit(main(sys.argv[1:]))")
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0  # type: ignore[attr-defined]
+    runner = subprocess.Popen(
+        [sys.executable, "-c", code, "run", "workflow.yml", "--json", "--param", f"py={sys.executable}",
+         "--state-dir", str(served.state_dir)],
+        cwd=served.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        creationflags=flags,
+    )
+    try:
+        wait_for((served.root / "holding").exists, "the task below the helper", seconds=60)
+        port = int((served.root / "server.port").read_text())
+        assert is_open(port)
+        runner.send_signal(getattr(signal, name))
+        out, err = runner.communicate(timeout=60)
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.communicate()
+
+    assert runner.returncode == 130, out + err
+    assert err.strip().splitlines()[-1] == "interrupted"
+    wait_for(lambda: not is_open(port), "the helper's port to close", seconds=10)
+    report = json.loads(out)  # with --json the caller still learns which run to resume
+    assert report["status"] == "failed"
+    assert {task["id"]: task["status"] for task in report["tasks"]} == {"server": "success", "hold": "failed"}
+    events = [event["event"] for event in served.events(report["id"])]
+    assert events.index("run_interrupted") < events.index("helper_stopped") < events.index("run_finished")
+
+    (served.root / "release").write_text("x", encoding="utf-8")
+    assert served.engine().resume(report["id"]).ok
+    assert (served.root / "starts").read_text() == "xx"
+    assert_closed(served)
+
+
+def test_ctrl_c_while_a_helper_is_starting_stops_it(served: Project, tmp_path: Path) -> None:
+    task = Task(id="server", shell=(sys.executable, "server.py"), background=True,
+                ready=Ready(file="never.txt", timeout=60))
+    cancel = threading.Event()
+
+    def cancel_once_it_listens() -> None:
+        wait_for((served.root / "server.port").exists, "the helper to listen", seconds=60)
+        cancel.set()
+
+    threading.Thread(target=cancel_once_it_listens, daemon=True).start()
+    result, process = start_helper(task, env=dict(os.environ), cwd=served.root, log_path=tmp_path / "server.log",
+                                   attempt=1, cancel=cancel)
+    assert process is None
+    assert (result.ok, result.cancelled, result.error) == (False, True, "cancelled")
+    assert_closed(served)
+
+
+def test_a_second_ctrl_c_ends_the_patience_with_helpers(served: Project, tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    helpers = _Helpers()
+    for task_id in ("one", "two"):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        helpers.add(task_id, process, 30.0)
+    asked: list[int] = []
+    killed: list[int] = []
+    real_kill = engine_module.kill_process_tree
+
+    def impatient(process: "subprocess.Popen[bytes]", grace: float) -> None:
+        asked.append(process.pid)
+        raise KeyboardInterrupt
+
+    def kill(process: "subprocess.Popen[bytes]") -> None:
+        killed.append(process.pid)
+        real_kill(process)
+
+    monkeypatch.setattr(engine_module, "stop_process_tree", impatient)
+    monkeypatch.setattr(engine_module, "kill_process_tree", kill)
+    with EventLog(tmp_path / "events.jsonl", "run") as log:
+        served.engine()._stop_helpers(helpers, helpers.ids(), log, "test")  # must not raise
+    assert len(asked) == 1 and len(killed) == 2  # the first was asked nicely, then both were killed
+    assert helpers.ids() == []
+
+
+# -- validation --------------------------------------------------------------------------
+
+
+def problems(task: dict) -> list[str]:
+    with pytest.raises(WorkflowError) as caught:
+        parse_workflow({"tasks": {"t": task}})
+    return caught.value.problems
+
+
+def test_background_and_ready_are_validated() -> None:
+    assert problems({"shell": "x", "background": "yes"}) == ["task 't': 'background' must be true or false"]
+    assert problems({"python": "m:f", "background": True}) == ["task 't': 'background' is only valid for shell steps"]
+    assert problems({"shell": "x", "ready": {"port": 80}}) == [
+        "task 't': 'ready' is only valid together with 'background: true'"]
+    combined = problems({"shell": "x", "background": True, "timeout": 5, "capture": "json", "produces": "f"})
+    assert [problem.split(":")[1].strip() for problem in combined] == [
+        "'timeout' cannot be combined with 'background", "'capture' cannot be combined with 'background",
+        "'produces' cannot be combined with 'background"]
+
+    def ready(spec: object) -> list[str]:
+        return problems({"shell": "x", "background": True, "ready": spec})
+
+    assert ready("port 80") == ["task 't': 'ready' must be a mapping with one of 'port', 'file' and 'log'"]
+    assert ready({"prot": 80}) == ["task 't': ready: unknown key 'prot'"]
+    assert ready({"port": 80, "file": "f"}) == [
+        "task 't': ready: only one of 'port', 'file' and 'log' may be given, got port, file"]
+    for bad in (0, 65536, True, "80", 8.5):
+        assert ready({"port": bad}) == [
+            "task 't': ready: 'port' must be a number from 1 to 65535 or a ${{ ... }} placeholder"], bad
+    assert ready({"file": "f", "host": "localhost"}) == ["task 't': ready: 'host' is only used together with 'port'"]
+    assert ready({"port": 80, "host": ""}) == ["task 't': ready: 'host' must be a host name or address"]
+    assert ready({"file": 5}) == ["task 't': ready: 'file' must be a file path"]
+    assert ready({"log": "("})[0].startswith("task 't': ready: 'log' is not a valid regular expression: ")
+    assert ready({"log": 5}) == ["task 't': ready: 'log' must be a regular expression"]
+    assert ready({"port": 80, "timeout": 0}) == ["task 't': ready: 'timeout' must be a number > 0"]
+
+    task = parse_workflow({"tasks": {"t": {"shell": "x", "background": True, "grace_period": 1, "retries": 2,
+                                           "ready": {"port": 8080, "host": "localhost", "timeout": 5}}}}).tasks["t"]
+    assert task.background and task.ready == Ready(port=8080, host="localhost", timeout=5.0)
+    plain = parse_workflow({"tasks": {"t": {"shell": "x", "background": True}}}).tasks["t"]
+    assert plain.ready is None and Ready().describe() == "the process to start"
+    assert not parse_workflow({"tasks": {"t": {"shell": "x", "background": False}}}).tasks["t"].background

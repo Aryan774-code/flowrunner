@@ -26,7 +26,9 @@ workflow.yml
 | `dag.py` | iterative DFS cycle detection, Kahn topological sort, execution levels |
 | `conditions.py` | parses `when` with `ast` and interprets a whitelisted subset |
 | `engine.py` | decides what is runnable, submits to a thread pool, records outcomes |
-| `executor.py` | runs one attempt as a subprocess, enforces the timeout, stops the process group |
+| `executor.py` | runs one attempt as a subprocess, enforces the timeout, stops the process group; reads captured output, starts helper processes |
+| `templates.py` | checks and fills in `${{ ... }}` placeholders, with the parser of `conditions.py` |
+| `api.py` | the run report (`--json`) and `run_workflow`, `resume_run`, `get_run` |
 | `pyrunner.py` | child-process entry point that imports and calls a Python step |
 | `store.py` | SQLite schema and thread-safe access; resume bookkeeping |
 | `logs.py` | JSON-lines event log with a console mirror; layout of the task logs |
@@ -53,6 +55,12 @@ workflow.yml
   resuming is the intended workflow; a `workflow_changed` warning is logged
   when the file differs from the one the run started with.
 
+- **A helper process belongs to the scheduling loop, not to a worker.** A
+  worker starts it and waits until it is ready; the loop stops it, in a
+  `finally`, after the thread pool has shut down, so a helper that became
+  ready during an interrupt is not missed. Nothing watches a helper while it
+  runs: if it dies, the tasks that need it fail on their own.
+
 ## Platform differences
 
 | | Linux | macOS | Windows |
@@ -61,7 +69,8 @@ workflow.yml
 | Each attempt in its own process group | yes | yes | no |
 | Stop: SIGTERM, `grace_period`, SIGKILL | yes | yes | no: `taskkill /F /T` at once |
 | Background processes stopped after an attempt | yes | yes | no |
-| SIGTERM / SIGHUP to flowrunner handled like Ctrl+C | yes | yes | Ctrl+C only |
+| Helper processes stopped when the run ends | SIGTERM, `grace_period`, SIGKILL | the same | `taskkill /F /T` at once |
+| Signals to flowrunner handled like Ctrl+C | SIGTERM, SIGHUP | SIGTERM, SIGHUP | Ctrl+Break |
 | `shell:` string runs through | `/bin/sh` | `/bin/sh` | `cmd.exe` |
 
 On macOS, signalling a process group that only holds processes which have

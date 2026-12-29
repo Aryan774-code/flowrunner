@@ -5,6 +5,9 @@ The public API is intentionally small:
 * :func:`flowrunner.loader.load_workflow` parses and validates a workflow file.
 * :class:`flowrunner.engine.Engine` runs or resumes a workflow.
 * :class:`flowrunner.store.Store` persists run state in SQLite.
+* :func:`flowrunner.api.run_workflow`, :func:`flowrunner.api.resume_run` and
+  :func:`flowrunner.api.get_run` do the above in one call and return the run
+  report that ``--json`` prints.
 
 The names below are imported lazily (PEP 562). Every Python step starts a
 child interpreter that imports this package, and it should not pay for loading
@@ -17,7 +20,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 #: The one place the version is written; packaging reads it from here.
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 _EXPORTS = {
     "Engine": "flowrunner.engine",
@@ -30,6 +33,9 @@ _EXPORTS = {
     "Task": "flowrunner.models",
     "Workflow": "flowrunner.models",
     "Store": "flowrunner.store",
+    "get_run": "flowrunner.api",
+    "resume_run": "flowrunner.api",
+    "run_workflow": "flowrunner.api",
 }
 
 __all__ = [
@@ -42,11 +48,15 @@ __all__ = [
     "Workflow",
     "WorkflowError",
     "__version__",
+    "get_run",
     "load_workflow",
     "parse_workflow",
+    "resume_run",
+    "run_workflow",
 ]
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers and IDEs only
+    from flowrunner.api import get_run, resume_run, run_workflow
     from flowrunner.engine import Engine, RunSummary
     from flowrunner.errors import FlowrunnerError, WorkflowError
     from flowrunner.loader import load_workflow, parse_workflow

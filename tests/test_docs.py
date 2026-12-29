@@ -28,7 +28,7 @@ from flowrunner.models import Status, TriggerRule
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = (ROOT / "docs" / "reference.md").read_text(encoding="utf-8")
 DOCUMENTS = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "docs/tutorial.md", "docs/reference.md",
-             "docs/troubleshooting.md", "docs/architecture.md"]
+             "docs/troubleshooting.md", "docs/architecture.md", "docs/integration.md"]
 
 
 def subcommands() -> dict[str, argparse.ArgumentParser]:
@@ -103,9 +103,9 @@ def test_every_environment_variable_is_in_the_reference() -> None:
 
 def test_the_readme_stays_short_and_links_to_the_documents() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert len(readme.splitlines()) <= 320
-    for target in ("docs/tutorial.md", "docs/reference.md", "docs/troubleshooting.md", "SECURITY.md",
-                   "CONTRIBUTING.md"):
+    assert len(readme.splitlines()) <= 330  # 320 until 0.4.0 added the Stability section
+    for target in ("docs/tutorial.md", "docs/reference.md", "docs/troubleshooting.md", "docs/integration.md",
+                   "SECURITY.md", "CONTRIBUTING.md"):
         assert f"]({target})" in readme, target
     assert "/releases" in readme and "pip install flowrunner` by name" in readme
     assert not re.search(r"\b\d+ (tests|passed)\b", readme)  # counts go stale
@@ -212,9 +212,13 @@ def run_changelog_script(*arguments: str) -> "subprocess.CompletedProcess[str]":
 def test_the_release_notes_are_the_changelog_section_of_the_version() -> None:
     result = run_changelog_script(flowrunner.__version__)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith("A release about proof")
-    assert "### Fixed" in result.stdout
-    assert "## 0.2.0" not in result.stdout and "Parameters in the environment" not in result.stdout
+    assert result.stdout.startswith("A release about working with other programs")
+    assert "### Added" in result.stdout
+    assert "## 0.3.0" not in result.stdout and "A release about proof" not in result.stdout
+
+    earlier = run_changelog_script("0.3.0")
+    assert earlier.returncode == 0 and earlier.stdout.startswith("A release about proof")
+    assert "### Fixed" in earlier.stdout and "## 0.2.0" not in earlier.stdout
 
 
 def test_a_version_without_a_changelog_section_stops_the_release() -> None:

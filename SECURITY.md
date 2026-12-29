@@ -47,7 +47,14 @@ sandbox.
   written, and parameters reach it as environment variables. A command that
   uses them unquoted (`rm -rf $FLOWRUNNER_PARAM_DIR`) is open to whoever
   chooses the parameter. Prefer the list form or a Python step, and never
-  build workflow files from untrusted input.
+  build workflow files from untrusted input. The same holds for `${{ ... }}`
+  placeholders: in a `shell:` string the value of a parameter or of another
+  program's output becomes part of the command line. In the list form it is
+  always one argument.
+- **Helper processes.** A `background: true` task runs whatever its command
+  is, for as long as the run needs it. flowrunner starts no listener of its
+  own; what address a helper listens on is up to the helper. The bundled
+  example binds 127.0.0.1 only.
 - **Secrets.** Parameters, task outputs and error messages are stored
   unencrypted in the SQLite file and the logs of the state directory, and
   printed by `status` and `logs`. Tasks inherit the whole environment of the

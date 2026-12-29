@@ -4,8 +4,7 @@ This walk-through uses only the files in `examples/`. Every step is a Python
 function from the standard library, so it runs the same on Linux, macOS and
 Windows and needs no network access.
 
-The output below was captured from real runs of version 0.3.0 on Linux with
-Python 3.12. Run ids, times and durations will differ on your machine, and
+The output below was captured from real runs on Linux with Python 3.12. Run ids, times and durations will differ on your machine, and
 tasks that run in parallel may print their lines in another order. A test
 (`tests/test_docs.py`) runs these commands in this order and compares the
 output, so the page cannot drift from the program.
@@ -15,7 +14,7 @@ root of the repository:
 
 ```console
 $ flowrunner --version
-flowrunner 0.3.0
+flowrunner 0.4.0
 ```
 
 ## 1. Validate a workflow

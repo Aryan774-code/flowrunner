@@ -1,0 +1,70 @@
+# Several command-line programs in one run, the way flowrunner drives real tools:
+#
+#   site       a helper process (a local web server) that stays while it is needed
+#   scrape     prints a JSON report; `capture: json` makes it the task's output
+#   summarise  gets a field of that report as an argument
+#   digest     has to leave a file behind (`produces`)
+#
+# The four programs in examples/tools/ are stand-ins written in Python, so the
+# example needs nothing installed and no network: the server listens on
+# 127.0.0.1 only, on a port it picks itself.
+#
+#   flowrunner run examples/multi_tool.yml
+#   flowrunner run examples/multi_tool.yml --param python=python3   # no `python` command
+#   flowrunner run examples/multi_tool.yml --json                   # the run report as JSON
+#
+# See docs/integration.md.
+
+name: multi_tool
+description: A helper process, captured JSON output and expected output files.
+
+params:
+  python: python                  # the interpreter that runs the stand-in programs
+  out: output/multi_tool          # relative to this file
+
+tasks:
+  site:
+    description: Serves three pages until the tasks below it have ended.
+    shell: ["${{ params.python }}", tools/fake_site.py, --port, "0"]
+    background: true
+    ready:
+      log: 'serving on http://127\.0\.0\.1:(?P<port>\d+)'
+      timeout: 30
+
+  scrape:
+    description: Fetches the pages and reports what it did as JSON on standard output.
+    needs: site
+    shell:
+      - "${{ params.python }}"
+      - tools/fake_scrape.py
+      - --url
+      - "http://127.0.0.1:${{ tasks.site.output.port }}"
+      - --out
+      - "${{ params.out }}/items.jsonl"
+      - --json
+    capture: json
+    produces: "${{ params.out }}/items.jsonl"
+    retries: 1
+    retry_delay: 0.2
+
+  summarise:
+    description: Reads the file the report names.
+    needs: scrape
+    shell: ["${{ params.python }}", tools/fake_summarise.py, "${{ tasks.scrape.output.output }}", --json]
+    capture: json
+
+  digest:
+    description: Writes one page from the fields of both reports.
+    needs: [scrape, summarise]
+    shell:
+      - "${{ params.python }}"
+      - tools/fake_digest.py
+      - --pages
+      - "${{ tasks.scrape.output.pages_fetched }}"
+      - --items
+      - "${{ tasks.summarise.output.items }}"
+      - --total
+      - "${{ tasks.summarise.output.total }}"
+      - --out
+      - "${{ params.out }}/digest.md"
+    produces: ["${{ params.out }}/digest.md"]

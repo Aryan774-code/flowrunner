@@ -18,11 +18,12 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import subprocess
 import threading
 import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TextIO
@@ -30,12 +31,20 @@ from typing import Any, TextIO
 from flowrunner.conditions import Condition
 from flowrunner.dag import topological_order, upstream_of
 from flowrunner.errors import ConditionError, FlowrunnerError
-from flowrunner.executor import AttemptResult, run_attempt
+from flowrunner.executor import (
+    DEFAULT_GRACE_PERIOD,
+    AttemptResult,
+    kill_process_tree,
+    run_attempt,
+    start_helper,
+    stop_process_tree,
+)
 from flowrunner.loader import load_workflow
 from flowrunner.locks import RunLock
 from flowrunner.logs import EventLog, task_log_path
 from flowrunner.models import Status, Task, TriggerRule, Workflow, param_env_name, param_name_problems
 from flowrunner.store import Store, utc_now
+from flowrunner.templates import TemplateError, render
 
 DEFAULT_MAX_PARALLEL = 4
 
@@ -103,6 +112,60 @@ def _plain_params(params: dict[str, Any]) -> dict[str, Any]:
     return plain
 
 
+def fill_in(task: Task, namespace: dict[str, Any]) -> Task:
+    """Return ``task`` with its ``${{ ... }}`` placeholders replaced by values.
+
+    Raises :class:`TemplateError` when a placeholder has no value.
+    """
+    shell = task.shell
+    if isinstance(shell, str):
+        shell = render(shell, namespace)
+    elif shell is not None:
+        shell = tuple(render(part, namespace) for part in shell)
+    ready = task.ready
+    if ready is not None:
+        port = ready.port
+        if isinstance(port, str):
+            text = render(port, namespace).strip()
+            if not (text.isascii() and text.isdigit() and 1 <= int(text) <= 65535):
+                raise TemplateError(f"ready: port {ready.port} gave {text[:40]!r}, expected a number from 1 to 65535")
+            port = int(text)
+        file = render(ready.file, namespace) if ready.file is not None else None
+        ready = replace(ready, port=port, file=file)
+    return replace(
+        task,
+        shell=shell,
+        env={name: render(value, namespace) for name, value in task.env.items()},
+        cwd=render(task.cwd, namespace) if task.cwd is not None else None,
+        produces=tuple(render(path, namespace) for path in task.produces),
+        ready=ready,
+    )
+
+
+class _Helpers:
+    """The helper processes (``background: true``) that are running for one run."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: dict[str, tuple[subprocess.Popen[bytes], float]] = {}
+
+    def add(self, task_id: str, process: subprocess.Popen[bytes], grace: float) -> None:
+        with self._lock:
+            self._running[task_id] = (process, grace)
+
+    def ids(self) -> list[str]:
+        with self._lock:
+            return list(self._running)
+
+    def get(self, task_id: str) -> tuple[subprocess.Popen[bytes], float] | None:
+        with self._lock:
+            return self._running.get(task_id)
+
+    def discard(self, task_id: str) -> None:
+        with self._lock:
+            self._running.pop(task_id, None)
+
+
 class Engine:
     """Runs and resumes workflows, persisting every state change to a :class:`Store`."""
 
@@ -121,6 +184,8 @@ class Engine:
         self.state_dir = Path(state_dir).resolve()
         self.console = console
         self.max_parallel = max_parallel
+        #: Id of the run this engine executed last, also when it was interrupted.
+        self.last_run_id: str | None = None
 
     # -- public API --------------------------------------------------------
 
@@ -180,9 +245,31 @@ class Engine:
             if task.status == Status.SKIPPED and task.task_id in workflow.tasks
         }
         reset = self.store.prepare_resume(record.id, workflow)
+        reset.extend(self._restart_helpers(workflow, record.id, revivable))
         self.store.update_run(record.id, params=merged)
         return self._execute(workflow, record.id, merged, resume=record.resumes + 1, reset=reset,
                              workflow_changed=changed, revivable=revivable)
+
+    def _restart_helpers(self, workflow: Workflow, run_id: str, revivable: set[str]) -> list[str]:
+        """Reset helper tasks that tasks of this resume will need, and return their ids.
+
+        A helper process was stopped when the earlier invocation ended, so its
+        ``success`` says nothing now. It is started again if a task below it is
+        going to run, or may be withdrawn and run again (see ``_revived``).
+        """
+        states = {record.task_id: record.status for record in self.store.get_tasks(run_id)}
+        upstream = {task_id: upstream_of(workflow.graph, task_id) for task_id in workflow.tasks}
+        restarted = []
+        for task_id, task in workflow.tasks.items():
+            if not task.background or states.get(task_id) != Status.SUCCESS:
+                continue
+            below = [other for other in workflow.tasks if task_id in upstream[other]]
+            if any(states.get(other) not in Status.SATISFIED or not revivable.isdisjoint(upstream[other])
+                   for other in below):
+                self.store.update_task(run_id, task_id, status=Status.PENDING, attempts=0, exit_code=None, error=None,
+                                       output=None, started_at=None, finished_at=None, duration=None)
+                restarted.append(task_id)
+        return restarted
 
     # -- scheduling loop ---------------------------------------------------
 
@@ -197,6 +284,7 @@ class Engine:
         workflow_changed: bool = False,
         revivable: set[str] | None = None,
     ) -> RunSummary:
+        self.last_run_id = run_id
         run_dir = self._run_dir(run_id)
         revivable = set(revivable or ())
         records = {record.task_id: record for record in self.store.get_tasks(run_id)}
@@ -205,6 +293,7 @@ class Engine:
         outputs = {task_id: records[task_id].output for task_id in workflow.tasks}
         order = topological_order(workflow.graph)
         upstream = {task_id: upstream_of(workflow.graph, task_id) for task_id in order}
+        helpers = _Helpers()
         workers = self.max_parallel or workflow.max_parallel or DEFAULT_MAX_PARALLEL
         cancel = threading.Event()
         started = time.monotonic()
@@ -236,7 +325,7 @@ class Engine:
             try:
                 while True:
                     self._schedule(workflow, run_id, params, order, upstream, status, attempts, outputs, futures, pool,
-                                   log, cancel, run_dir, resume, revivable)
+                                   log, cancel, run_dir, resume, revivable, helpers)
                     if not futures:
                         break
                     # A timed wait keeps Ctrl+C responsive on Windows, where an untimed
@@ -245,6 +334,8 @@ class Engine:
                     for future in done:
                         task_id = futures.pop(future)
                         self._record(run_id, task_id, future.result(), status, outputs, log)
+                    if done:
+                        self._stop_unneeded_helpers(helpers, order, upstream, status, revivable, log)
             except KeyboardInterrupt:
                 interrupted = True
                 # Withdraw tasks still queued for a worker first: they stay pending.
@@ -260,6 +351,8 @@ class Engine:
                 raise
             finally:
                 pool.shutdown(wait=True)
+                # After the pool: a worker may just have started a helper.
+                self._stop_helpers(helpers, helpers.ids(), log, "the run has ended")
 
             finished_ok = all(state in Status.SATISFIED for state in status.values())
             final = Status.SUCCESS if finished_ok and not interrupted else Status.FAILED
@@ -298,6 +391,7 @@ class Engine:
         run_dir: Path,
         resume: int,
         revivable: set[str],
+        helpers: _Helpers,
     ) -> None:
         """Resolve every task that can be decided now; submit the runnable ones.
 
@@ -338,18 +432,18 @@ class Engine:
                     continue
 
                 env = self._task_env(workflow, task, run_id, params)
+                namespace = {
+                    "params": params,
+                    "env": env,
+                    "tasks": {
+                        other: {"status": status[other], "output": outputs.get(other), "attempts": attempts[other]}
+                        # `tasks[params.x]` is not checked by the loader. Like `outputs`
+                        # below, it must not expose a state that depends on timing.
+                        for other in workflow.tasks
+                        if other in upstream[task_id]
+                    },
+                }
                 if task.when is not None:
-                    namespace = {
-                        "params": params,
-                        "env": env,
-                        "tasks": {
-                            other: {"status": status[other], "output": outputs.get(other), "attempts": attempts[other]}
-                            # `tasks[params.x]` is not checked by the loader. Like `outputs`
-                            # below, it must not expose a state that depends on timing.
-                            for other in workflow.tasks
-                            if other in upstream[task_id]
-                        },
-                    }
                     try:
                         should_run = Condition(task.when).evaluate(namespace)
                     except ConditionError as exc:
@@ -367,6 +461,16 @@ class Engine:
                         continue
 
                 self._revived(run_id, task_id, order, upstream, status, attempts, outputs, log, revivable)
+                try:
+                    task = fill_in(task, namespace)
+                except TemplateError as exc:
+                    status[task_id] = Status.FAILED
+                    self.store.update_task(run_id, task_id, status=Status.FAILED, error=str(exc),
+                                           finished_at=utc_now())
+                    log.emit("task_failed", str(exc), task=task_id, level="error")
+                    progressed = True
+                    continue
+                env = self._task_env(workflow, task, run_id, params)  # again: its `env` may have been filled in
                 context = {
                     "run_id": run_id,
                     "workflow": workflow.name,
@@ -384,7 +488,7 @@ class Engine:
                     "state_dir": str(self.state_dir),
                 }
                 future = pool.submit(self._run_task, workflow, task, run_id, env, context, attempts, log, cancel, run_dir,
-                                     resume)
+                                     resume, helpers)
                 futures[future] = task_id
                 submitted.add(task_id)
 
@@ -456,6 +560,69 @@ class Engine:
             log.emit("task_failed", f"failed: {result.error}", task=task_id, level="error",
                      error=result.error, exit_code=result.exit_code, duration=round(result.duration, 3))
 
+    # -- helper processes --------------------------------------------------
+
+    def _stop_unneeded_helpers(
+        self,
+        helpers: _Helpers,
+        order: list[str],
+        upstream: dict[str, set[str]],
+        status: dict[str, str],
+        revivable: set[str],
+        log: EventLog,
+    ) -> None:
+        """Stop the helpers whose dependent tasks have all ended.
+
+        A helper nothing depends on stays until the run ends. A task below an
+        undecided revivable task may still be run again, so it counts as open.
+        """
+        unneeded = []
+        for task_id in helpers.ids():
+            below = [other for other in order if task_id in upstream[other]]
+            if below and all(status[other] in Status.FINISHED and revivable.isdisjoint(upstream[other])
+                             for other in below):
+                unneeded.append(task_id)
+        self._stop_helpers(helpers, unneeded, log, "the tasks that need it have ended")
+
+    def _stop_helpers(self, helpers: _Helpers, task_ids: list[str], log: EventLog, reason: str) -> None:
+        """Stop helper processes; never raises.
+
+        Each gets SIGTERM and its grace period (see ``stop_process_tree``). A
+        Ctrl+C while waiting for that ends the patience: this helper and the
+        remaining ones are killed at once.
+        """
+        hurry = False
+        for task_id in task_ids:
+            entry = helpers.get(task_id)
+            if entry is None:
+                continue
+            process, grace = entry
+            ended_early = process.poll() is not None
+            try:
+                try:
+                    if hurry:
+                        kill_process_tree(process)
+                    else:
+                        stop_process_tree(process, grace)
+                except KeyboardInterrupt:
+                    hurry = True
+                    kill_process_tree(process)
+            except Exception as exc:  # e.g. taskkill is missing; the run must still be closed properly
+                log.emit("helper_stopped", f"helper process could not be stopped: {type(exc).__name__}: {exc}",
+                         task=task_id, level="error", pid=process.pid, exit_code=process.returncode,
+                         ended_early=ended_early)
+                helpers.discard(task_id)
+                continue
+            helpers.discard(task_id)
+            if ended_early:
+                log.emit("helper_stopped",
+                         f"helper process had already ended by itself (exit code {process.returncode})",
+                         task=task_id, level="warning", pid=process.pid, exit_code=process.returncode,
+                         ended_early=True)
+            else:
+                log.emit("helper_stopped", f"helper process stopped: {reason}", task=task_id, pid=process.pid,
+                         exit_code=process.returncode, ended_early=False)
+
     # -- worker side -------------------------------------------------------
 
     def _task_env(self, workflow: Workflow, task: Task, run_id: str, params: dict[str, Any]) -> dict[str, str]:
@@ -482,6 +649,7 @@ class Engine:
         cancel: threading.Event,
         run_dir: Path,
         resume: int,
+        helpers: _Helpers,
     ) -> AttemptResult:
         """Run a task with its retry policy. Executes on a worker thread."""
         started = time.monotonic()
@@ -500,18 +668,34 @@ class Engine:
                 self.store.update_task(run_id, task.id, **fields)
                 log.emit("task_started", f"started (attempt {attempt}/{policy.max_attempts})", task=task.id,
                          attempt=attempt, max_attempts=policy.max_attempts, kind=task.kind)
-                result = run_attempt(
-                    task,
-                    env={**env, "FLOWRUNNER_ATTEMPT": str(attempt)},
-                    cwd=cwd,
-                    log_path=task_log_path(run_dir, task.id),
-                    work_dir=run_dir,
-                    attempt=attempt,
-                    context={**context, "attempt": attempt},
-                    sys_path=[str(workflow.base_dir)],
-                    cancel=cancel,
-                    resume=resume,
-                )
+                if task.background:
+                    result, process = start_helper(
+                        task,
+                        env={**env, "FLOWRUNNER_ATTEMPT": str(attempt)},
+                        cwd=cwd,
+                        log_path=task_log_path(run_dir, task.id),
+                        attempt=attempt,
+                        cancel=cancel,
+                        resume=resume,
+                    )
+                    if process is not None:
+                        grace = DEFAULT_GRACE_PERIOD if task.grace_period is None else task.grace_period
+                        helpers.add(task.id, process, grace)
+                        log.emit("helper_started", f"helper process is ready (pid {process.pid})", task=task.id,
+                                 pid=process.pid)
+                else:
+                    result = run_attempt(
+                        task,
+                        env={**env, "FLOWRUNNER_ATTEMPT": str(attempt)},
+                        cwd=cwd,
+                        log_path=task_log_path(run_dir, task.id),
+                        work_dir=run_dir,
+                        attempt=attempt,
+                        context={**context, "attempt": attempt},
+                        sys_path=[str(workflow.base_dir)],
+                        cancel=cancel,
+                        resume=resume,
+                    )
                 if result.ok or result.cancelled or attempt == policy.max_attempts:
                     break
                 delay = policy.delay_before(attempt + 1)

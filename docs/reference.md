@@ -3,7 +3,8 @@
 Everything flowrunner accepts: commands and options, exit codes, environment
 variables, the workflow file, conditions, states and the state directory.
 For a guided tour see the [tutorial](tutorial.md); for errors see
-[troubleshooting](troubleshooting.md).
+[troubleshooting](troubleshooting.md); for the JSON output and for workflows
+that run other programs see [integration](integration.md).
 
 ## Commands
 
@@ -32,7 +33,7 @@ For a guided tour see the [tutorial](tutorial.md); for errors see
 | `--max-parallel N` | `run`, `resume`, `schedule` | at most N tasks at once (overrides `max_parallel` in the file; default 4) |
 | `-q`, `--quiet` | `run`, `resume`, `schedule` | do not print per-task progress |
 | `-n`, `--limit N` | `status` | number of runs to list (default 20) |
-| `--json` | `status` | print machine-readable JSON |
+| `--json` | `run`, `resume`, `status`, `validate`, `prune` | print the result as JSON on standard output and everything else on standard error; the shapes are in [integration](integration.md) |
 | `--attempt N` | `logs` | only attempt N of TASK, counted since the task last ran or was resumed |
 | `--every INTERVAL` | `schedule` | interval such as `30s`, `5m`, `1h30m`, or a number of seconds |
 | `--cron EXPR` | `schedule` | five-field cron expression or a shortcut such as `@daily` |
@@ -54,7 +55,7 @@ For a guided tour see the [tutorial](tutorial.md); for errors see
 | 0 | success: the workflow is valid, the run succeeded, every scheduled run succeeded, or the command had nothing to complain about |
 | 1 | a run finished as `failed` (`run`, `resume`), or at least one scheduled run failed (`schedule`); also when the reader of the output went away (`flowrunner logs ... \| head`) |
 | 2 | usage error, invalid workflow file, unknown run or task, a run that is still being executed by another process, or a state database that cannot be used |
-| 130 | interrupted by Ctrl+C, SIGTERM or SIGHUP |
+| 130 | interrupted by Ctrl+C, SIGTERM or SIGHUP, or by Ctrl+Break on Windows |
 
 ### Environment variables
 
@@ -112,6 +113,17 @@ tasks:
     needs: [extract, compress]
     trigger: always                   # all_success (default), always or on_failure
     shell: rm -rf build/tmp
+
+  server:
+    shell: [python, -m, http.server, "8765", --bind, 127.0.0.1]
+    background: true                  # a helper process: stays while tasks need it
+    ready: {port: 8765, timeout: 30}  # or  file: PATH  or  log: REGEX
+
+  fetch:
+    needs: server
+    shell: [python, fetch.py, --out, "${{ params.rows }}.json", --json]
+    capture: json                     # standard output becomes the task's output (or: text)
+    produces: "${{ params.rows }}.json"   # a file, or a list of files, that has to exist afterwards
 ```
 
 ### Top-level keys
@@ -146,6 +158,10 @@ tasks:
 | `grace_period` | number from 0 | seconds between SIGTERM and SIGKILL (default 5; not on Windows) |
 | `when` | expression | run only if true, see [Conditions](#conditions) |
 | `trigger` | `all_success`, `always`, `on_failure` | see [Trigger rules](#trigger-rules) |
+| `capture` | `json` or `text` | shell steps: standard output becomes the task's output, see [Running other programs](#running-other-programs) |
+| `produces` | path or list of paths | files, relative to `cwd`, that have to exist when the step has ended with exit code 0 |
+| `background` | boolean | shell steps: start a helper process and leave it running while tasks need it (default false) |
+| `ready` | mapping | with `background`: one of `port`, `file`, `log`, plus `host` (with `port`, default `127.0.0.1`) and `timeout` (seconds, default 30) |
 
 A task id starts with a letter or `_` and consists of letters, digits, `_`
 and `-`. Unknown and duplicate keys are errors, so typos do not pass
@@ -154,6 +170,32 @@ reports every problem in one pass.
 
 With `retry_delay: 10` and `retry_jitter: 0.2` the first retry waits between
 8 and 12 seconds, chosen at random; the result never exceeds `retry_max_delay`.
+
+### Running other programs
+
+These keys are explained with examples in
+[integration](integration.md#running-other-programs-from-a-workflow); in short:
+
+- **`capture: json`** reads the standard output of a shell step as one JSON
+  document (UTF-8, at most 16 MiB) and makes it the task's output;
+  `capture: text` keeps it as a string. Standard error goes to the log, and
+  standard output is copied there when the step has ended. Output that is
+  empty or not JSON fails the task.
+- **`${{ params.NAME }}` and `${{ tasks.ID.output.FIELD }}`** are replaced
+  when a task starts, in `shell`, the task's `env`, `cwd`, `produces` and
+  `ready: {port, file}`. Strings are inserted as they are, other values as
+  JSON. A placeholder without a value fails the task; one that reads a task
+  which is not upstream is rejected by `validate`. `$${{` is a literal `${{`.
+  `when` is evaluated before placeholders are filled in, and sees the task's
+  `env` values as they are written in the file.
+- **`produces`** fails the task with `expected output file is missing: PATH`
+  when a file is not there. Only existence is checked.
+- **`background: true`** makes the task `success` as soon as its process is
+  ready (`ready`), and stops the process when every task below it has ended,
+  or at the end of the run if nothing is below it: also after a failure, on
+  Ctrl+C and on SIGTERM. `timeout`, `capture` and `produces` cannot be
+  combined with it. `ready: {log: REGEX}` makes the named groups of the match
+  the task's output.
 
 ### Python steps
 
@@ -230,8 +272,8 @@ with a number, say) makes the task `failed`.
 | --- | --- |
 | `pending` | not decided yet |
 | `running` | an attempt is being executed |
-| `success` | finished with exit code 0 |
-| `failed` | non-zero exit, timeout, cancellation or condition error, after all retries |
+| `success` | finished with exit code 0 (and its `capture` and `produces` checks passed); for a helper process: it became ready |
+| `failed` | non-zero exit, timeout, cancellation, a failed `capture` or `produces` check, after all retries; a condition error or a placeholder without a value |
 | `skipped` | `when` was false, or an `on_failure` task had nothing to react to; downstream tasks still run |
 | `upstream_failed` | not run because a dependency failed |
 
@@ -284,6 +326,8 @@ blocked, skipped, interrupted and newly added tasks.
 - Below a task that was skipped: if it runs this time (its `when` is true
   now), the tasks that follow it run again, even those that had succeeded. If
   it is skipped again, they are kept.
+- A helper process (`background: true`) is started again if a task below it
+  is going to run.
 - A run that succeeded cannot be resumed; that is a usage error.
 - A step that was running when its runner was killed is run again from the
   start, so steps should be safe to repeat. See
@@ -292,7 +336,9 @@ blocked, skipped, interrupted and newly added tasks.
 ### Stopping tasks
 
 A task is stopped when its `timeout` passes or the run is interrupted (Ctrl+C,
-SIGTERM, SIGHUP).
+SIGTERM, SIGHUP; on Windows Ctrl+C and Ctrl+Break). A helper process
+(`background: true`) is stopped the same way when the tasks below it have
+ended, and at the latest when the run ends, however it ends.
 
 **Linux and macOS.** Every attempt runs in a process group of its own. The
 whole group gets SIGTERM, then `grace_period` seconds (default 5) to finish,
@@ -351,6 +397,7 @@ catch-up for runs missed while the scheduler was not running.
   flowrunner.db                 SQLite: runs and task states
   runs/<run-id>/events.jsonl    structured event log
   runs/<run-id>/<task>.log      stdout and stderr of every attempt
+  runs/<run-id>/<task>.stdout   with `capture`: stdout of the last attempt
   runs/<run-id>/run.lock        empty; locked while the run is being executed
 ```
 
@@ -381,7 +428,9 @@ One JSON object per line:
 
 Event names: `run_started`, `run_resumed`, `workflow_changed`, `task_started`,
 `task_retry`, `task_succeeded`, `task_failed`, `task_skipped`,
-`task_upstream_failed`, `tasks_reset`, `run_interrupted`, `run_finished`.
+`task_upstream_failed`, `tasks_reset`, `run_interrupted`, `run_finished`,
+`helper_started` (with `pid`), `helper_stopped` (with `pid`, `exit_code`,
+`ended_early`).
 
 If a runner is killed while it writes an event, the file can hold one line
 that is cut short. The next event starts on a new line, and

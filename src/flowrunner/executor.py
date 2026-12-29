@@ -4,13 +4,21 @@ Both step kinds end up as a subprocess: shell steps directly, Python steps via
 :mod:`flowrunner.pyrunner`. Output (stdout and stderr) is streamed straight
 into a per-task log file, which avoids pipe-buffer deadlocks and keeps memory
 use flat for chatty tasks.
+
+A shell step with ``capture`` writes its standard output to a file of its own,
+which is read when the step has ended. A step with ``background: true`` is a
+helper process: :func:`start_helper` returns as soon as it can be used and
+leaves it running; whoever started it stops it with :func:`stop_process_tree`.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -20,7 +28,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from flowrunner.logs import attempt_header, task_file_stem
-from flowrunner.models import Task
+from flowrunner.models import Capture, Ready, Task
 
 _POLL_SECONDS = 0.1
 #: Seconds a task gets to finish after SIGTERM before it is killed (``grace_period``).
@@ -29,6 +37,12 @@ _GROUP_POLL_SECONDS = 0.05
 _PYRUNNER = str(Path(__file__).with_name("pyrunner.py"))
 _ERROR_TAIL_CHARS = 300
 _ERROR_TAIL_BYTES = 64 * 1024
+#: Largest standard output that ``capture`` turns into a task output.
+CAPTURE_LIMIT_BYTES = 16 * 1024 * 1024
+#: A helper without a ``ready`` check has to survive this long to count as started.
+_SETTLE_SECONDS = 0.3
+_CONNECT_TIMEOUT = 0.5
+_READY_LOG_BYTES = 1024 * 1024
 
 
 @dataclass
@@ -154,6 +168,60 @@ def _start_section(log_file: BinaryIO, attempt: int, resume: int) -> int:
     return log_file.tell()
 
 
+def capture_path(work_dir: Path, task_id: str) -> Path:
+    """Return where the standard output of a step with ``capture`` is kept."""
+    return work_dir / f"{task_file_stem(task_id)}.stdout"
+
+
+def _not_a_number(text: str) -> Any:
+    raise ValueError(f"{text} is not valid JSON")
+
+
+def read_capture(path: Path, mode: str) -> tuple[Any, str | None]:
+    """Turn captured standard output into a task output. Return ``(output, error)``."""
+    try:
+        size = path.stat().st_size
+        if size > CAPTURE_LIMIT_BYTES:
+            return None, (f"captured standard output is too large: {size} bytes"
+                          f" (the limit is {CAPTURE_LIMIT_BYTES}); write it to a file instead")
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"could not read captured standard output: {exc.strerror or exc}"
+    if mode == Capture.TEXT:
+        # "\r\n" is what a program in text mode writes on Windows.
+        return raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").rstrip("\n"), None
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return None, f"standard output is not valid UTF-8: {exc}"
+    if not text.strip():
+        return None, "standard output is empty, expected JSON (capture: json)"
+    try:
+        # NaN and Infinity are not JSON, and a later reader may refuse them.
+        return json.loads(text, parse_constant=_not_a_number), None
+    except (ValueError, RecursionError) as exc:
+        return None, f"standard output is not valid JSON (capture: json): {exc}"
+
+
+def _append_capture(log_file: BinaryIO, path: Path) -> None:
+    """Copy captured standard output to the end of the task's log, after what stderr wrote."""
+    try:
+        with path.open("rb") as source:
+            if log_file.seek(0, os.SEEK_END) > 0:
+                log_file.seek(-1, os.SEEK_END)
+                if log_file.read(1) != b"\n":
+                    log_file.write(b"\n")
+            shutil.copyfileobj(source, log_file)
+            log_file.flush()
+    except OSError:
+        pass  # the log is for people; the captured file is what counts
+
+
+def missing_files(task: Task, cwd: Path) -> list[str]:
+    """Return the ``produces`` entries of ``task`` that are not files now."""
+    return [path for path in task.produces if not (cwd / path).is_file()]
+
+
 def run_attempt(
     task: Task,
     *,
@@ -179,6 +247,7 @@ def run_attempt(
     stem = task_file_stem(task.id)
     payload_path = work_dir / f"{stem}.payload.json"
     result_path = work_dir / f"{stem}.result.json"
+    stdout_path = capture_path(work_dir, task.id) if task.capture is not None else None
     use_shell = False
 
     if task.python is not None:
@@ -203,20 +272,26 @@ def run_attempt(
 
     with log_path.open("a+b") as log_file:
         offset = _start_section(log_file, attempt, resume)
+        stdout_file: BinaryIO | None = None
         try:
+            if stdout_path is not None:
+                stdout_file = stdout_path.open("wb")  # emptied for every attempt
             process = subprocess.Popen(
                 command,
                 shell=use_shell,
                 cwd=cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
+                stdout=log_file if stdout_file is None else stdout_file,
+                stderr=subprocess.STDOUT if stdout_file is None else log_file,
                 **popen_kwargs,
             )
         except (OSError, ValueError) as exc:  # ValueError: a null byte in an argument or variable
             payload_path.unlink(missing_ok=True)
             return AttemptResult(ok=False, error=f"could not start process: {exc}", duration=time.monotonic() - started)
+        finally:
+            if stdout_file is not None:
+                stdout_file.close()  # the child has its own handle
 
         deadline = started + task.timeout if task.timeout is not None else None
         result = AttemptResult(ok=False)
@@ -241,6 +316,8 @@ def run_attempt(
                 stop_process_tree(process, grace)
             elif process.poll() is None:  # an error in the loop above, on Windows
                 kill_process_tree(process)
+        if stdout_path is not None:
+            _append_capture(log_file, stdout_path)
 
     result.duration = time.monotonic() - started
     try:
@@ -256,8 +333,119 @@ def run_attempt(
             except (OSError, ValueError, KeyError) as exc:
                 result.error = f"could not read step result: {exc}"
                 return result
+        if stdout_path is not None and task.capture is not None:
+            result.output, result.error = read_capture(stdout_path, task.capture)
+            if result.error is not None:
+                result.output = None
+                return result
+        missing = missing_files(task, cwd)
+        if missing:
+            result.output = None
+            result.error = f"expected output file is missing: {', '.join(missing)}"
+            return result
         result.ok = True
         return result
     finally:
         payload_path.unlink(missing_ok=True)
         result_path.unlink(missing_ok=True)
+
+
+def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, started: float) -> tuple[bool, Any]:
+    """Check once whether a helper can be used. Return ``(ready, output)``."""
+    if ready is None or (ready.port is None and ready.file is None and ready.log is None):
+        return time.monotonic() - started >= _SETTLE_SECONDS, None
+    if ready.port is not None:
+        try:
+            with socket.create_connection((ready.host, int(ready.port)), timeout=_CONNECT_TIMEOUT):
+                return True, None
+        except (OSError, ValueError, OverflowError):
+            return False, None
+    if ready.file is not None:
+        return (cwd / ready.file).exists(), None
+    try:
+        with log_path.open("rb") as handle:
+            handle.seek(offset)
+            text = handle.read(_READY_LOG_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return False, None
+    match = re.search(ready.log or "", text)
+    if match is None:
+        return False, None
+    return True, (match.groupdict() or None)
+
+
+def start_helper(
+    task: Task,
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    log_path: Path,
+    attempt: int,
+    cancel: threading.Event,
+    resume: int = 0,
+) -> tuple[AttemptResult, subprocess.Popen[bytes] | None]:
+    """Start the helper process of a ``background`` task and wait until it can be used.
+
+    Returns the outcome and, when it is ok, the running process. The caller
+    owns that process from then on and has to end it with
+    :func:`stop_process_tree`. In every other case the process is gone when
+    this returns: it ended by itself, did not become ready within
+    ``ready.timeout`` seconds, or the run was cancelled.
+    """
+    grace = DEFAULT_GRACE_PERIOD if task.grace_period is None else task.grace_period
+    ready = task.ready
+    started = time.monotonic()
+    command: str | list[str] = task.shell if isinstance(task.shell, str) else list(task.shell or ())
+    popen_kwargs: dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True  # own process group, so the whole tree can be stopped
+
+    with log_path.open("a+b") as log_file:
+        offset = _start_section(log_file, attempt, resume)
+        try:
+            process = subprocess.Popen(
+                command,
+                shell=isinstance(command, str),
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                **popen_kwargs,
+            )
+        except (OSError, ValueError) as exc:
+            return AttemptResult(ok=False, error=f"could not start process: {exc}",
+                                 duration=time.monotonic() - started), None
+    # The log is closed here; the helper writes to it through its own handle.
+
+    result = AttemptResult(ok=False)
+    deadline = started + (ready.timeout if ready is not None else Ready.timeout)
+    waiting_for = ready.describe() if ready is not None else Ready().describe()
+    try:
+        while True:
+            exit_code = process.poll()
+            if exit_code is not None:
+                result.exit_code = exit_code
+                detail = _last_line(log_path, offset)
+                result.error = (f"helper process ended before it was ready (exit code {exit_code})"
+                                + (f": {detail}" if detail else ""))
+                break
+            is_ready, output = _is_ready(ready, cwd, log_path, offset, started)
+            if is_ready:
+                result.ok = True
+                result.output = output
+                break
+            if cancel.is_set():
+                result.cancelled = True
+                result.error = "cancelled"
+                break
+            if time.monotonic() >= deadline:
+                result.timed_out = True
+                result.error = f"helper process was not ready after {deadline - started:g}s (waiting for {waiting_for})"
+                break
+            time.sleep(_POLL_SECONDS)
+    finally:
+        if not result.ok:
+            stop_process_tree(process, grace)
+    result.duration = time.monotonic() - started
+    return (result, process) if result.ok else (result, None)
