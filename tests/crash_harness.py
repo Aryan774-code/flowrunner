@@ -196,7 +196,12 @@ def calls(root: Path) -> dict[str, int]:
     return {path.name: len(path.read_text(encoding="utf-8").splitlines()) for path in sorted(folder.iterdir())}
 
 
-def wait_for_orphans(root: Path, seconds: float = 0.3) -> None:
+#: Seconds without a new call before the tasks of a dead runner are taken to have ended.
+#: Longer on Windows, where an interpreter takes much longer to start.
+QUIET = 1.5 if os.name == "nt" else 0.3
+
+
+def wait_for_orphans(root: Path, seconds: float = QUIET) -> None:
     """Give the tasks a dead runner left behind a moment to end.
 
     They are short, and this is only a courtesy. A resume that overlaps with
