@@ -1,0 +1,64 @@
+# Security
+
+## Reporting a problem
+
+Please report security problems privately, through GitHub's private
+vulnerability reporting: open the repository's **Security** tab and choose
+**Report a vulnerability**
+(<https://github.com/Aryan774-code/flowrunner/security/advisories/new>).
+Do not open a public issue for something that could be misused.
+
+Say which version you used, what you did and what happened. A small workflow
+file that shows the problem helps most. This is a personal project without a
+guaranteed response time. Only the latest release gets fixes.
+
+## What flowrunner is
+
+flowrunner runs the commands and Python functions named in a workflow file,
+with the rights of the user who starts it. **A workflow file is a program.**
+Running one you did not write is running somebody else's code. There is no
+sandbox.
+
+## What it protects against
+
+- **`when` conditions cannot run code.** They are parsed with `ast` and
+  interpreted by a walker that knows comparisons, `and`, `or`, `not`, lookups
+  and literals only. There are no calls, no arithmetic and no attribute
+  access on Python objects; nothing is passed to `eval`. Property tests feed
+  it generated expressions to check that it stays inside that grammar.
+- **YAML is loaded with the safe loader.** A workflow file cannot build
+  Python objects while it is read.
+- **Files beside a workflow cannot replace the standard library** for the
+  process that starts a Python step: the workflow's directory is searched
+  after it, and the task's working directory is not searched.
+- **The `logs` command only opens files of tasks recorded for the run.** A
+  task name given on the command line is never turned into a path, and
+  `prune` removes a symbolic link in place of a run directory without
+  following it.
+- **Parameter names are checked** before they become environment variables.
+- **Two processes cannot execute the same run**, as long as the file system
+  provides working file locks.
+
+## What it does not protect against
+
+- **The steps themselves.** A `shell` or `python` step can do anything the
+  user can. `validate` checks the structure of a file, not what its commands do.
+- **Shell strings.** A `shell:` string is handed to the platform shell as
+  written, and parameters reach it as environment variables. A command that
+  uses them unquoted (`rm -rf $FLOWRUNNER_PARAM_DIR`) is open to whoever
+  chooses the parameter. Prefer the list form or a Python step, and never
+  build workflow files from untrusted input.
+- **Secrets.** Parameters, task outputs and error messages are stored
+  unencrypted in the SQLite file and the logs of the state directory, and
+  printed by `status` and `logs`. Tasks inherit the whole environment of the
+  process that started flowrunner. Do not pass secrets as parameters or
+  return them from steps; let a step read them from a secret store.
+- **Other users of the machine.** The state directory is created with the
+  default permissions of the user. Anyone who can write to it, or to the
+  workflow file or its step modules, controls what a run or resume executes.
+- **Resource use.** There is no limit on memory, processor time, disk space
+  or the number of processes a step starts, apart from the per-attempt
+  `timeout`.
+- **Tasks left behind by a killed runner.** If flowrunner itself is killed
+  outright, tasks it had started may keep running. On Windows, background
+  processes of a step are never stopped.

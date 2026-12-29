@@ -359,3 +359,24 @@ def test_ctrl_c_gives_tasks_the_grace_period(term_aware: Project) -> None:
     out, err = runner.communicate(timeout=60)
     assert runner.returncode == 130, out + err
     assert (term_aware.root / "polite.term").read_text() == "asked to stop"
+
+
+@posix_only
+def test_a_group_of_uncollected_processes_counts_as_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS refuses to signal a group that only holds zombies; that must not look like a live group."""
+    from flowrunner import executor
+
+    calls: list[int] = []
+
+    def refuse(group: int, number: int) -> None:
+        calls.append(number)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(executor, "_killpg", refuse)
+    process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    process.wait(timeout=60)
+    started = time.monotonic()
+    executor.stop_process_tree(process, grace=30)
+    assert time.monotonic() - started < 10  # it did not sit out the grace period
+    assert calls == [signal.SIGTERM]
+    assert executor._signal_group(process.pid, 0) is False

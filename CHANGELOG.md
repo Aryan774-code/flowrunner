@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.3.0 - 2026-12-29
+
+A release about proof: a review of 0.2.0, a crash recovery harness, property
+tests, documentation that is checked against the program, and downloadable
+releases.
+
+### Changes you may notice
+
+- **Intervals accept ASCII digits only.** `٣s` and `１０s` were read as 3 and
+  10 seconds next to a unit and are now refused, as they already were when
+  written without a unit.
+- **An empty `--every ""` or `--cron ""`** is an error. It used to be ignored,
+  and the `schedule:` block of the file was used instead.
+- **Task ids that are device names on Windows** (`nul`, `con`, `prn`, `aux`,
+  `com1`, `lpt1` and so on) get a leading `~` in their file names
+  (`runs/<run-id>/~nul.log`), on every platform. On Windows the output of
+  such a task was lost and a Python step with such an id could not return a
+  value. Logs of such tasks written by 0.2.0 on Linux or macOS are not found
+  by `flowrunner logs` any more.
+- **`flowrunner.logs.read_events`** leaves out a line that is not a JSON
+  object instead of raising.
+
+### Fixed
+
+- A runner that was killed while it wrote an event left half a line in
+  `events.jsonl`, and the first event of the resume was glued to it, which
+  made both unreadable. New events now start on a line of their own.
+- `events.jsonl` is written with `\n` line endings on every platform.
+- An interval that is too large for a floating-point number
+  (`every: 1000...0` with hundreds of digits) and a cron field with thousands
+  of digits ended in a traceback instead of a validation error.
+- A cron search starting in the last months of the year 9999 raised
+  `OverflowError` instead of "never matches".
+- `validate` printed `schedule: cron None` for
+  `schedule: {cron: null, every: 5m}`.
+
+### Added
+
+- `tests/crash_harness.py`: kills the runner at every database write and
+  logged event of a run, resumes, and compares the final state with an
+  uninterrupted run; also kills the resume, and kills from outside. The
+  README reports the numbers. A sample runs in the normal test suite.
+- Property tests (hypothesis) for cron, intervals, cycle detection and
+  ordering, the `when` evaluator, parameter names, retry delays, task logs
+  and whole workflow files. `hypothesis` joins the `dev` extra.
+- `docs/tutorial.md`, `docs/reference.md`, `docs/troubleshooting.md`,
+  `docs/architecture.md`, `SECURITY.md` and `CONTRIBUTING.md`. The README is
+  shorter and links to them.
+- Tests that run the commands shown in the README and the tutorial and
+  compare the output, and that fail when a command-line option, workflow key,
+  event name or exit code is missing from the reference.
+- A release workflow: pushing a tag `vX.Y.Z` that matches the package version
+  builds the wheel and the source archive and publishes them as a GitHub
+  Release, with this file's section as notes. The README explains how to
+  install a release.
+
+### Documentation
+
+- Windows: the fact that tasks are killed at once, without SIGTERM or
+  `grace_period`, is stated in the feature list, the reference, the
+  troubleshooting page and the limitations.
+- macOS has no `setsid` command; the reference says how to keep a background
+  process alive there.
+- The macOS CI job may fail without failing the run. GitHub has cancelled it
+  repeatedly for lack of runners, so no macOS test run has completed yet.
+
 ## 0.2.0 - 2026-12-29
 
 ### Changes you may notice

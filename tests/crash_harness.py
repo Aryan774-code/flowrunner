@@ -42,6 +42,7 @@ STEPS = '''
 """Steps for the crash recovery harness. Every step can be repeated safely."""
 import json
 import os
+import time
 from pathlib import Path
 
 
@@ -58,7 +59,14 @@ def _write(value, context):
     # Written beside the target and moved into place, so a repeated step never leaves half a file.
     scratch = target.with_suffix(f".{os.getpid()}.tmp")
     scratch.write_text(json.dumps({"value": value, "inputs": inputs}, sort_keys=True), encoding="utf-8")
-    os.replace(scratch, target)
+    for attempt in range(50):
+        try:
+            os.replace(scratch, target)
+            break
+        except PermissionError:  # Windows: a copy of this step left by a killed runner has the file open
+            if attempt == 49:
+                raise
+            time.sleep(0.05)
     return {"value": value, "seen": sorted(inputs)}
 
 
@@ -191,9 +199,10 @@ def calls(root: Path) -> dict[str, int]:
 def wait_for_orphans(root: Path, seconds: float = 0.3) -> None:
     """Give the tasks a dead runner left behind a moment to end.
 
-    They are short. A resume that overlaps with one is still correct, because
-    the steps replace their files atomically; this only keeps the call counts
-    below from being read while an orphan is about to add to them.
+    They are short, and this is only a courtesy. A resume that overlaps with
+    one is still correct: the steps replace their files atomically, and a task
+    that was running when the runner died is repeated by the resume anyway, so
+    it is not among the kept tasks whose call counts are compared.
     """
     before = calls(root)
     deadline = time.monotonic() + seconds

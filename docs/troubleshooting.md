@@ -1,0 +1,126 @@
+# Troubleshooting
+
+The errors a new user is most likely to meet, and what to do about each.
+Messages are quoted as flowrunner prints them.
+
+## Installing and starting
+
+**`flowrunner: command not found`** (or `'flowrunner' is not recognized`).
+The virtual environment is not active, or the package is not installed in it.
+Activate it (`source .venv/bin/activate`, on Windows `.venv\Scripts\activate`)
+and run `pip install -e .` in the clone. `python -m flowrunner` works wherever
+the package is importable.
+
+**`pip install flowrunner` installed something else.** This project is not on
+PyPI. A package of that name there is not this one. Install from a clone or
+from a release file, as the README describes.
+
+**`requires a different Python`.** flowrunner needs Python 3.11 or newer.
+
+## Workflow files
+
+**`error: FILE: N problems found`.** `validate` lists every problem at once.
+The usual ones:
+
+| Message | Cause |
+| --- | --- |
+| `unknown key 'retrys'` | a typo; keys are checked strictly, see the [reference](reference.md#task-keys) |
+| `duplicate key 'build' on line 12` | the same key twice in one mapping; YAML would silently keep the last |
+| `exactly one of 'shell' and 'python' is required` | a task has neither or both |
+| `needs unknown task 'x'` | a misspelt task id in `needs` |
+| `dependency cycle: a -> b -> a` | the tasks need each other; the path is shown |
+| `'python' must look like 'package.module:callable'` | a `:` separates module and function, not a `.` |
+| `'when' refers to task 'x', which is not upstream of 'y'` | add `x` to the `needs` of `y` |
+| `'trigger: always' requires 'needs'` | a trigger reacts to how the tasks in `needs` ended |
+
+**`'-' is not supported in condition`.** A task id or key with a hyphen has
+to be quoted in `when`: `tasks["my-task"].status`, not `tasks.my-task.status`.
+
+**`parameter name 'my-param' is not valid`.** Parameter names become
+environment variables: letters, digits and `_` only, not starting with a
+digit, and no two that differ only in case.
+
+**`invalid YAML`.** Often a `when` or `shell` value that starts with a quote,
+`*`, `{` or `[`, or contains `: `. Put the whole value in quotes.
+
+**A value is not what you wrote.** YAML reads `yes`, `no`, `on` and `off` as
+booleans and `1e3` as a number. Quote strings that look like something else.
+
+## Running
+
+**`ModuleNotFoundError` in a Python step.** Modules are imported relative to
+the directory of the workflow file, not the directory you start flowrunner
+in, and not the task's `cwd`. Put the module beside the workflow file or
+install it. A module cannot have the name of a standard-library module
+(`json.py`, `csv.py`, `logging.py`): the standard library wins.
+
+**`exit code 3` and `is not JSON-serialisable`.** A Python step returned
+something JSON cannot hold (a set, a `datetime`, an object). Return
+dictionaries, lists, strings, numbers, booleans or `None`; pass paths to
+large data instead of the data.
+
+**`could not start process`.** For a `shell:` list the first item must be a
+program that can be found. On Windows, commands built into the shell (`echo`,
+`dir`) need the string form.
+
+**`timed out after 30s`.** The limit is per attempt. Raise `timeout`, or
+find out what the step was doing with `flowrunner logs RUN_ID TASK`.
+
+**A shell step works on Linux and fails on Windows** (or the other way
+round). A `shell:` string is given to the platform shell: `/bin/sh` on Linux
+and macOS, `cmd.exe` on Windows. Use a Python step or the list form for
+workflows that have to run everywhere.
+
+**A task was killed without warning on Windows.** That is how it works
+there: no SIGTERM, no `grace_period`. See
+[Stopping tasks](reference.md#stopping-tasks).
+
+**A background process started by a step disappears** (Linux, macOS). The
+process group of an attempt is stopped when the attempt ends. Start a process
+that has to stay in a session of its own, see
+[Stopping tasks](reference.md#stopping-tasks).
+
+**`could not evaluate condition ...: TypeError`.** The condition compared
+values that cannot be compared, usually `null` with a number because a key is
+missing. Guard it: `tasks.a.output.rows and tasks.a.output.rows > 0`.
+
+## Runs, resume and state
+
+**`error: no run state found in .flowrunner`** or **`no run found with id`.**
+State lives in `./.flowrunner` of the directory you were in when the run was
+started. Change to that directory, or pass `--state-dir`, or set
+`FLOWRUNNER_HOME`.
+
+**`run id prefix '2026' is ambiguous`.** Give more characters of the id.
+
+**`run ... is already being executed by another process`.** Somebody is
+running or resuming that run right now. Wait, or stop that process first.
+
+**`run ... already succeeded; nothing to resume`.** Start a new run.
+
+**`status` says `interrupted`.** The process that executed the run is gone
+(killed, crashed, power cut). `flowrunner resume RUN_ID` continues it. If the
+runner was killed outright, the tasks it had started may still be running:
+check for them first, or the resume starts a second copy.
+
+**A resume did not repeat a task I wanted repeated.** Tasks that succeeded
+are kept. Start a new run to repeat everything.
+
+**`state database ... was written by a newer flowrunner`.** Upgrade
+flowrunner, or use another state directory.
+
+**`error: state database ...: database is locked`.** Another process held the
+database for more than 30 seconds, or the state directory is on a network
+file system without working locks. Keep the state directory on a local disk.
+
+## Scheduling
+
+**`cron expression needs 5 fields`.** There is no seconds field and no year.
+Quote the expression on the command line: `--cron "*/15 * * * *"`.
+
+**`cron ... field out of range`.** Also raised for a step larger than the
+field (`*/61` minutes) and for a range written backwards (`FRI-MON`).
+
+**A scheduled run did not happen.** Times are local times. The scheduler
+runs in the foreground; runs missed while it was not running are not made up
+for. Use the operating system's service manager to keep it alive.

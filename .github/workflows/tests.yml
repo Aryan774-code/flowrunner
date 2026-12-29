@@ -17,8 +17,8 @@ jobs:
     name: ruff
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Install
@@ -30,10 +30,12 @@ jobs:
     name: mypy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+      # The source imports nothing beyond PyYAML, whose stubs are in the dev extra;
+      # there are no other optional extras to install.
       - name: Install
         run: python -m pip install -e ".[dev]"
       - name: Type-check
@@ -42,6 +44,11 @@ jobs:
   pytest:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    # GitHub has cancelled the macOS job more than once because no runner was
+    # free, which marked the whole run as failed although no test had failed.
+    # Until that job completes reliably it may fail without turning the run red.
+    # No macOS run has completed yet, so this hides nothing that was ever green.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -52,15 +59,19 @@ jobs:
             python-version: "3.14"
           - os: macos-latest
             python-version: "3.13"
+    env:
+      HYPOTHESIS_PROFILE: ci   # the same generated examples on every run
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+      # The annotate plugin shows failing tests on the run's summary page,
+      # readable without access to the logs.
       - name: Install
-        run: python -m pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev]" pytest-github-actions-annotate-failures
       # The floor is two points below what Linux measures. The signal and
-      # process-group tests are skipped on Windows, so there is no floor there.
+      # process-group tests are skipped on Windows, so the floor applies on Linux only.
       - name: Test with coverage floor
         if: runner.os == 'Linux'
         run: python -m pytest --cov=flowrunner --cov-report=term-missing --cov-fail-under=91
@@ -68,12 +79,28 @@ jobs:
         if: runner.os != 'Linux'
         run: python -m pytest --cov=flowrunner --cov-report=term-missing
 
+  crash-recovery:
+    name: crash recovery (every kill point)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -e ".[dev]" pytest-github-actions-annotate-failures
+      # The other jobs try a sample of the kill points; this one tries all of them.
+      - name: Kill the runner at every step, resume, compare
+        env:
+          FLOWRUNNER_CRASH_FULL: "1"
+        run: python -m pytest tests/test_crash_recovery.py
+
   build:
     name: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Install build tools

@@ -8,6 +8,7 @@ dist/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.hypothesis/
 htmlcov/
 
 # Virtual environments
