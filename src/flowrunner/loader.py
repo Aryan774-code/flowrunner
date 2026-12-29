@@ -345,4 +345,4 @@ def _validate_schedule(schedule: Any, problems: list[str]) -> dict[str, Any] | N
     except ScheduleError as exc:
         problems.append(f"schedule: {exc}")
         return None
-    return dict(schedule)
+    return {key: value for key, value in schedule.items() if value is not None}

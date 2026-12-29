@@ -16,6 +16,7 @@ this module write and read that layout.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from collections.abc import Iterator
@@ -36,7 +37,12 @@ class EventLog:
         self._file: TextIO | None = None
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
-            self._file = path.open("a", encoding="utf-8")
+            torn = _ends_inside_a_line(path)
+            # newline="\n": one event per "\n"-terminated line on every platform.
+            self._file = path.open("a", encoding="utf-8", newline="\n")
+            if torn:  # a runner that was killed while writing left half a line behind
+                self._file.write("\n")
+                self._file.flush()
 
     def emit(self, event: str, message: str, *, task: str | None = None, level: str = "info", **fields: Any) -> None:
         """Record one event.
@@ -92,10 +98,36 @@ class EventLog:
         self.close()
 
 
+def _ends_inside_a_line(path: Path) -> bool:
+    """Return True when the file has content that does not end with a line break."""
+    try:
+        with path.open("rb") as handle:
+            if handle.seek(0, os.SEEK_END) == 0:
+                return False
+            handle.seek(-1, os.SEEK_END)
+            return handle.read(1) != b"\n"
+    except OSError:
+        return False
+
+
 def read_events(path: Path) -> list[dict[str, Any]]:
-    """Load every event from a JSON-lines log file."""
-    with path.open(encoding="utf-8") as handle:
-        return [json.loads(line) for line in handle if line.strip()]
+    """Load every event from a JSON-lines log file.
+
+    A line that is not a JSON object is left out. The only way one comes about
+    is a runner that was killed while it wrote the line.
+    """
+    events: list[dict[str, Any]] = []
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                events.append(event)
+    return events
 
 
 _ATTEMPT_HEADER = re.compile(rb"--- attempt (\d+)(?: \(resume (\d+)\))? ---\r?\n?")
@@ -120,9 +152,28 @@ def attempt_header(attempt: int, resume: int = 0) -> str:
     return f"--- attempt {attempt}" + (f" (resume {resume})" if resume else "") + " ---"
 
 
+#: File names Windows reserves for devices, with any extension: `nul.log` is the device NUL there.
+_WINDOWS_DEVICES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"com{number}" for number in range(10)}
+    | {f"lpt{number}" for number in range(10)}
+)
+
+
+def task_file_stem(task_id: str) -> str:
+    """Return the file name (without extension) used for a task's files.
+
+    It is the task id, except for ids that are device names on Windows
+    (``nul``, ``con``, ``aux``, ``com1``, ...), which get a leading ``~``. That
+    character cannot occur in a task id, so no two tasks share a name. It is
+    done on every platform, so a state directory looks the same everywhere.
+    """
+    return "~" + task_id if task_id.lower() in _WINDOWS_DEVICES else task_id
+
+
 def task_log_path(run_dir: Path, task_id: str) -> Path:
     """Return where the output of a task is stored."""
-    return run_dir / f"{task_id}.log"
+    return run_dir / f"{task_file_stem(task_id)}.log"
 
 
 def attempt_sections(path: Path) -> list[AttemptSection]:

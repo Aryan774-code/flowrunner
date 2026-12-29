@@ -30,7 +30,8 @@ from typing import Protocol
 
 from flowrunner.errors import ScheduleError
 
-_INTERVAL_PART = re.compile(r"(\d+(?:\.\d+)?)([smhd])")
+# ASCII: "\d" alone also takes digits of other scripts, which float() would convert.
+_INTERVAL_PART = re.compile(r"(\d+(?:\.\d+)?)([smhd])", re.ASCII)
 # float() alone would also take "1_0", "1e5", "inf" and "nan".
 _PLAIN_NUMBER = re.compile(r"\d+(?:\.\d*)?|\.\d+", re.ASCII)
 _UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
@@ -50,7 +51,10 @@ def parse_interval(value: str | int | float) -> float:
     if isinstance(value, bool):
         raise ScheduleError(f"invalid interval: {value!r}")
     if isinstance(value, (int, float)):
-        seconds = float(value)
+        try:
+            seconds = float(value)
+        except OverflowError:  # an integer beyond the largest float
+            raise ScheduleError(f"interval is too long: {str(value)[:20]}...") from None
     else:
         text = str(value).strip().lower().replace(" ", "")
         if _PLAIN_NUMBER.fullmatch(text):
@@ -75,6 +79,8 @@ def parse_interval(value: str | int | float) -> float:
 
 _CRON_FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day", 1, 31), ("month", 1, 12), ("weekday", 0, 7))
 _CRON_VALUE = r"[0-9]+|[A-Za-z]{3}"
+#: No field needs more digits than this; longer numbers are refused before int() sees them.
+_CRON_MAX_DIGITS = 4
 _CRON_PART = re.compile(rf"(?:\*|({_CRON_VALUE})(?:-({_CRON_VALUE}))?)(?:/([0-9]+))?")
 _CRON_NAMES = {
     "month": {name: number for number, name in enumerate(
@@ -101,6 +107,8 @@ def _parse_cron_field(text: str, name: str, low: int, high: int) -> frozenset[in
         if match is None:
             raise ScheduleError(f"invalid cron {name} field: {text!r}")
         start_text, end_text, step_text = match.groups()
+        if any(token and token.isdigit() and len(token) > _CRON_MAX_DIGITS for token in match.groups()):
+            raise ScheduleError(f"cron {name} field out of range ({low}-{high}): {text[:20]!r}...")
         step = int(step_text) if step_text else 1
         if start_text is None:  # "*"
             start, end = low, high
@@ -188,8 +196,17 @@ class CronExpr:
 
     def next_after(self, moment: datetime) -> datetime:
         """Return the first matching minute strictly after ``moment``."""
+        try:
+            return self._search(moment)
+        except OverflowError:  # past the last date Python can represent
+            raise ScheduleError(f"cron expression {self.source!r} never matches") from None
+
+    def _search(self, moment: datetime) -> datetime:
         candidate = moment.replace(second=0, microsecond=0) + timedelta(minutes=1)
-        limit = candidate + _CRON_HORIZON
+        try:
+            limit = candidate + _CRON_HORIZON
+        except OverflowError:
+            limit = datetime.max.replace(tzinfo=candidate.tzinfo)
         while candidate < limit:
             if candidate.month not in self.months:
                 year, month = (candidate.year + 1, 1) if candidate.month == 12 else (candidate.year, candidate.month + 1)

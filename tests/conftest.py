@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import textwrap
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -9,12 +10,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import HealthCheck, settings
 
 from flowrunner.engine import Engine, RunSummary
 from flowrunner.loader import load_workflow
 from flowrunner.logs import read_events
 from flowrunner.models import Workflow
 from flowrunner.store import Store, TaskRecord
+
+# Property tests: the same examples on every run in CI, so a red run can be repeated.
+settings.register_profile("ci", derandomize=True, deadline=None, max_examples=200,
+                          suppress_health_check=[HealthCheck.function_scoped_fixture])
+settings.register_profile("dev", deadline=None, max_examples=100,
+                          suppress_health_check=[HealthCheck.function_scoped_fixture])
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci" if os.environ.get("CI") else "dev"))
 
 STEPS = '''
 """Step functions used by the test workflows."""

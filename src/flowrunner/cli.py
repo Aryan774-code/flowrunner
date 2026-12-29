@@ -316,7 +316,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
 def cmd_schedule(args: argparse.Namespace) -> int:
     """Run a workflow repeatedly on an interval or cron schedule (foreground)."""
     workflow = load_workflow(args.workflow)
-    if args.every or args.cron:
+    if args.every is not None or args.cron is not None:
         trigger = make_trigger(every=args.every, cron=args.cron)
     elif workflow.schedule:
         trigger = make_trigger(every=workflow.schedule.get("every"), cron=workflow.schedule.get("cron"))

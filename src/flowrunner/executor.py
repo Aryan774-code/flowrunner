@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from flowrunner.logs import attempt_header
+from flowrunner.logs import attempt_header, task_file_stem
 from flowrunner.models import Task
 
 _POLL_SECONDS = 0.1
@@ -176,8 +176,9 @@ def run_attempt(
     """
     grace = DEFAULT_GRACE_PERIOD if task.grace_period is None else task.grace_period
     started = time.monotonic()
-    payload_path = work_dir / f"{task.id}.payload.json"
-    result_path = work_dir / f"{task.id}.result.json"
+    stem = task_file_stem(task.id)
+    payload_path = work_dir / f"{stem}.payload.json"
+    result_path = work_dir / f"{stem}.result.json"
     use_shell = False
 
     if task.python is not None:
