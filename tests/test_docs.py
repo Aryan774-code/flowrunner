@@ -234,3 +234,12 @@ def test_the_release_workflow_reads_the_version_the_way_the_package_writes_it() 
     assert re.findall(r'^__version__ = "(.*)"$', source, flags=re.MULTILINE) == [flowrunner.__version__]
     workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "src/flowrunner/__init__.py" in workflow and "contents: write" in workflow
+
+
+def test_a_release_waits_for_the_tests() -> None:
+    workflows = ROOT / ".github" / "workflows"
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+    tests = (workflows / "tests.yml").read_text(encoding="utf-8")
+    assert "  workflow_call:" in tests
+    assert "  tests:\n    uses: ./.github/workflows/tests.yml\n" in release
+    assert "  release:\n    needs: tests " in release
