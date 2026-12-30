@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:   # release.yml runs these jobs before it publishes
 
 permissions:
   contents: read
@@ -44,11 +45,6 @@ jobs:
   pytest:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    # GitHub has cancelled the macOS job more than once because no runner was
-    # free, which marked the whole run as failed although no test had failed.
-    # Until that job completes reliably it may fail without turning the run red.
-    # No macOS run has completed yet, so this hides nothing that was ever green.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,8 +53,6 @@ jobs:
         include:
           - os: windows-latest
             python-version: "3.14"
-          - os: macos-latest
-            python-version: "3.13"
     env:
       HYPOTHESIS_PROFILE: ci   # the same generated examples on every run
     steps:
@@ -77,6 +71,28 @@ jobs:
         run: python -m pytest --cov=flowrunner --cov-report=term-missing --cov-fail-under=91
       - name: Test
         if: runner.os != 'Linux'
+        run: python -m pytest --cov=flowrunner --cov-report=term-missing
+
+  # GitHub has cancelled the macOS job more than once because no runner was
+  # free, which marked the whole run as failed although no test had failed.
+  # Until that job completes reliably it may fail without turning the run red,
+  # and a release does not run it: a cancelled job would stop the release.
+  # No macOS run has completed yet, so this hides nothing that was ever green.
+  pytest-macos:
+    name: pytest (macos-latest, Python 3.13)
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: macos-latest
+    continue-on-error: true
+    env:
+      HYPOTHESIS_PROFILE: ci
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -e ".[dev]" pytest-github-actions-annotate-failures
+      - name: Test
         run: python -m pytest --cov=flowrunner --cov-report=term-missing
 
   crash-recovery:
