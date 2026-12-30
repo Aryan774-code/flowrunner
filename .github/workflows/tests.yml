@@ -77,7 +77,7 @@ jobs:
   # free, which marked the whole run as failed although no test had failed.
   # Until that job completes reliably it may fail without turning the run red,
   # and a release does not run it: a cancelled job would stop the release.
-  # No macOS run has completed yet, so this hides nothing that was ever green.
+  # It has passed when it did get a runner, so look at a real failure here.
   pytest-macos:
     name: pytest (macos-latest, Python 3.13)
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}

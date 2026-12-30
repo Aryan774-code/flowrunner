@@ -287,8 +287,8 @@ reference, and one that checks real `--json` output against the documented shape
 GitHub Actions runs the tests on Ubuntu with Python 3.11 to 3.14, on Windows
 and on macOS, with a coverage floor on Linux, plus ruff, mypy and a build.
 The macOS job may fail, because GitHub has repeatedly cancelled it for lack of
-runners; no macOS run has completed yet, so macOS rests on code review. A release
-runs the same jobs first, except the macOS one.
+runners, so a release may not have been tested there. A release runs the same
+jobs first, except the macOS one.
 
 ## Limitations
 
