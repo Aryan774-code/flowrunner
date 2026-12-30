@@ -64,4 +64,6 @@ Two parts of the suite can be turned up:
 
 The version is written once, in `src/flowrunner/__init__.py`. Pushing a tag
 `vX.Y.Z` that matches it makes `.github/workflows/release.yml` build the
-package and publish a GitHub Release with the changelog section as notes.
+package and publish a GitHub Release with the changelog section as notes. The
+whole test workflow runs on the tag first, without the macOS job; if anything
+fails, nothing is published.
