@@ -90,6 +90,12 @@ something besides its JSON, often a progress line. Send progress to standard
 error, or use the program's quiet option. `flowrunner logs RUN_ID TASK` shows
 what it printed.
 
+**`exit code 3 (standard output was not read; see the task's log)`.** A step
+with `capture` ended with an exit code that does not count as success, so its
+output was not used. `flowrunner logs RUN_ID TASK` shows what it printed. If
+the tool documents that code as "finished, with a result to look at", name it
+in `ok_exit_codes: [0, 3]`.
+
 **`expected output file is missing`.** The step ended with exit code 0 but
 did not write a file named in `produces`. Paths are relative to the task's
 `cwd`, which defaults to the directory of the workflow file, not the

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.1 - 2026-12-31
+
+Two additions for workflows that run other programs, found by running real
+tools under flowrunner. A workflow file that does not use the new keys runs
+as before; the one thing that reads differently is listed first.
+
+### Changes you may notice
+
+- **The error of a failed step with `capture`** no longer ends with the last
+  line of its standard output. A tool that printed indented JSON and ended
+  with exit code 3 used to fail with `exit code 3: }`. Now it is
+  `exit code 3 (standard output was not read; see the task's log)`, with the
+  last line of standard error in between if there is one. Steps without
+  `capture` are reported as before.
+- **A task of `validate --json` has a new field, `ok_exit_codes`.** The other
+  fields are unchanged.
+
+### Added
+
+- **`ok_exit_codes`** on a shell step: the exit codes that count as success
+  (default `[0]`), for tools that have a code for "finished, but look at the
+  result". With a listed code the task is a `success`, `capture` and
+  `produces` apply as after exit code 0, and the run report has the real
+  `exit_code`. Other codes fail the attempt and are retried as before. The
+  progress line and the `task_succeeded` event name a code that is not 0.
+  A non-empty list of integers from 0 to 255; not for Python steps or helper
+  processes.
+- **`ready: {http: URL}`** for a helper process: ready when a GET request to
+  the address is answered with a 2xx status. For a service whose port is open
+  before it can answer. Standard library only, proxy settings are not used.
+- **`examples/partial_result.yml`** with a stand-in tool that ends with exit
+  code 3 and a complete report.
+
 ## 0.4.0 - 2026-12-29
 
 A release about working with other programs: a workflow can now drive

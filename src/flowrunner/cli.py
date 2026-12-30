@@ -166,6 +166,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                     "background": task.background,
                     "capture": task.capture,
                     "produces": list(task.produces),
+                    "ok_exit_codes": list(task.ok_exit_codes),
                 }
                 for task in workflow.tasks.values()
             ],

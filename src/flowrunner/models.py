@@ -8,10 +8,23 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 #: Prefix of the environment variables that carry run parameters.
 PARAM_ENV_PREFIX = "FLOWRUNNER_PARAM_"
 _PARAM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def is_http_url(text: str) -> bool:
+    """Return whether ``text`` is an address ``ready: {http: ...}`` can ask: http or https, with a host."""
+    if any(character.isspace() or ord(character) < 32 for character in text):
+        return False
+    try:
+        parts = urlsplit(text)
+        parts.port  # noqa: B018 - raises ValueError for a port that is not a number
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
 
 
 def param_env_name(name: str) -> str:
@@ -135,9 +148,9 @@ class Capture:
 class Ready:
     """How to tell that a helper process (``background: true``) can be used.
 
-    At most one of ``port``, ``file`` and ``log`` is set; with none of them the
-    helper counts as ready once it has started and is still there a moment
-    later. ``port`` may still hold a ``${{ ... }}`` placeholder as text.
+    At most one of ``port``, ``file``, ``log`` and ``http`` is set; with none
+    of them the helper counts as ready once it has started and is still there
+    a moment later. ``port`` may still hold a ``${{ ... }}`` placeholder as text.
     """
 
     port: int | str | None = None
@@ -145,6 +158,7 @@ class Ready:
     file: str | None = None
     log: str | None = None
     timeout: float = 30.0
+    http: str | None = None
 
     def describe(self) -> str:
         """Say what is being waited for, for error messages."""
@@ -154,6 +168,8 @@ class Ready:
             return f"file {self.file}"
         if self.log is not None:
             return f"output matching {self.log!r}"
+        if self.http is not None:
+            return f"GET {self.http} to answer with a 2xx status"
         return "the process to start"
 
 
@@ -167,6 +183,7 @@ class Task:
 
     ``capture`` turns the standard output of a shell step into the task's
     output. ``produces`` lists files the step has to leave behind.
+    ``ok_exit_codes`` are the exit codes of a shell step that count as success.
     ``background`` makes the step a helper process that stays until the tasks
     that need it have ended (see :class:`Ready`).
     """
@@ -188,6 +205,7 @@ class Task:
     produces: tuple[str, ...] = ()
     background: bool = False
     ready: Ready | None = None
+    ok_exit_codes: tuple[int, ...] = (0,)
 
     @property
     def kind(self) -> str:

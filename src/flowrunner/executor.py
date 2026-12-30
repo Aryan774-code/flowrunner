@@ -6,13 +6,14 @@ into a per-task log file, which avoids pipe-buffer deadlocks and keeps memory
 use flat for chatty tasks.
 
 A shell step with ``capture`` writes its standard output to a file of its own,
-which is read when the step has ended. A step with ``background: true`` is a
+which is read when the step has ended with one of its ``ok_exit_codes``. A step with ``background: true`` is a
 helper process: :func:`start_helper` returns as soon as it can be used and
 leaves it running; whoever started it stops it with :func:`stop_process_tree`.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -23,6 +24,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -43,6 +46,10 @@ CAPTURE_LIMIT_BYTES = 16 * 1024 * 1024
 _SETTLE_SECONDS = 0.3
 _CONNECT_TIMEOUT = 0.5
 _READY_LOG_BYTES = 1024 * 1024
+#: Seconds one request of ``ready: {http: ...}`` may take before the next one is made.
+_HTTP_TIMEOUT = 2.0
+#: Asks the address as written: no proxy from the environment, which would not reach a loopback address.
+_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 @dataclass
@@ -144,13 +151,20 @@ def stop_process_tree(process: subprocess.Popen[bytes], grace: float = DEFAULT_G
         process.wait()
 
 
-def _last_line(log_path: Path, offset: int) -> str:
-    """Return the last non-empty line the attempt wrote to its log, if any."""
+def _last_line(log_path: Path, offset: int, end: int | None = None) -> str:
+    """Return the last non-empty line the attempt wrote to its log, if any.
+
+    ``end`` is where to stop reading: the log of a step with ``capture`` has a
+    copy of its standard output after that point, which is data, not a reason.
+    """
     try:
         with log_path.open("rb") as handle:
             size = handle.seek(0, os.SEEK_END)
-            handle.seek(max(offset, size - _ERROR_TAIL_BYTES))  # a chatty task may have written gigabytes
-            text = handle.read().decode("utf-8", errors="replace")
+            if end is not None:
+                size = min(size, end)
+            start = max(offset, size - _ERROR_TAIL_BYTES)  # a chatty task may have written gigabytes
+            handle.seek(start)
+            text = handle.read(max(0, size - start)).decode("utf-8", errors="replace")
     except OSError:
         return ""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -316,16 +330,25 @@ def run_attempt(
                 stop_process_tree(process, grace)
             elif process.poll() is None:  # an error in the loop above, on Windows
                 kill_process_tree(process)
+        stderr_end: int | None = None
         if stdout_path is not None:
+            stderr_end = log_file.seek(0, os.SEEK_END)
             _append_capture(log_file, stdout_path)
 
     result.duration = time.monotonic() - started
     try:
         if result.timed_out or result.cancelled:
             return result
-        if result.exit_code != 0:
-            detail = _last_line(log_path, offset)
+        if result.exit_code not in (task.ok_exit_codes if task.python is None else (0,)):
+            if result.exit_code == 0:
+                listed = ", ".join(map(str, task.ok_exit_codes))
+                result.error = f"exit code 0, which is not in 'ok_exit_codes' ({listed})"
+                return result
+            detail = _last_line(log_path, offset, stderr_end)
             result.error = f"exit code {result.exit_code}" + (f": {detail}" if detail else "")
+            if stdout_path is not None:
+                # The last line of the log is the end of the captured output: no reason for anything.
+                result.error += " (standard output was not read; see the task's log)"
             return result
         if task.python is not None:
             try:
@@ -350,10 +373,21 @@ def run_attempt(
         result_path.unlink(missing_ok=True)
 
 
+def _answers(url: str) -> bool:
+    """Make one GET request. Return whether the answer, after redirects, has a 2xx status."""
+    try:
+        with _HTTP.open(url, timeout=_HTTP_TIMEOUT) as response:
+            return 200 <= int(response.status) < 300
+    except (OSError, ValueError, http.client.HTTPException):  # URLError and HTTPError are OSErrors
+        return False
+
+
 def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, started: float) -> tuple[bool, Any]:
     """Check once whether a helper can be used. Return ``(ready, output)``."""
-    if ready is None or (ready.port is None and ready.file is None and ready.log is None):
+    if ready is None or (ready.port is None and ready.file is None and ready.log is None and ready.http is None):
         return time.monotonic() - started >= _SETTLE_SECONDS, None
+    if ready.http is not None:
+        return _answers(ready.http), None
     if ready.port is not None:
         try:
             with socket.create_connection((ready.host, int(ready.port)), timeout=_CONNECT_TIMEOUT):

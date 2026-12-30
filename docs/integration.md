@@ -3,8 +3,9 @@
 This page is the contract for programs that start flowrunner and read what it
 prints. The JSON shapes and exit codes described here will not change within
 0.4.x (see [Stability](../README.md#stability)). The second half shows how a
-workflow drives other command-line programs: captured JSON output, values
-passed on to later tasks, helper processes and expected output files.
+workflow drives other command-line programs: captured JSON output, exit
+codes that count as success, values passed on to later tasks, helper
+processes and expected output files.
 
 Everything else is in the [reference](reference.md).
 
@@ -72,7 +73,7 @@ Each task:
 | `id` | string | task id |
 | `status` | string | `success`, `failed`, `skipped`, `upstream_failed`, `pending`, `running` or `interrupted` |
 | `attempts` | integer | attempts made since the task was last started or resumed; 0 if it never ran |
-| `exit_code` | integer or null | exit code of the last attempt; null if nothing ran to an end, and for a helper process |
+| `exit_code` | integer or null | exit code of the last attempt; null if nothing ran to an end, and for a helper process. Not 0 for a `success` that ended with another of its [`ok_exit_codes`](#exit-codes-that-count-as-success-ok_exit_codes) |
 | `duration` | number or null | seconds, all attempts and waits together |
 | `error` | string or null | why the task failed or did not run |
 | `output` | any JSON value | return value of a Python step, captured standard output of a shell step (`capture`), named groups of `ready: {log: ...}`; null otherwise |
@@ -246,8 +247,10 @@ Printed by `validate --json` for a valid file (exit code 0).
 | `tasks` | list | one object per task, in the order of the file |
 
 Each task: `id`, `kind` (`shell` or `python`), `needs` (list of ids),
-`trigger`, `background` (boolean), `capture` (`json`, `text` or null) and
-`produces` (list of paths as written, placeholders not filled in).
+`trigger`, `background` (boolean), `capture` (`json`, `text` or null),
+`produces` (list of paths as written, placeholders not filled in) and
+`ok_exit_codes` (list of integers, `[0]` unless the task says otherwise; new
+in 0.4.1).
 
 `flowrunner validate examples/multi_tool.yml --json`:
 
@@ -286,7 +289,10 @@ Each task: `id`, `kind` (`shell` or `python`), `needs` (list of ids),
       "trigger": "all_success",
       "background": true,
       "capture": null,
-      "produces": []
+      "produces": [],
+      "ok_exit_codes": [
+        0
+      ]
     },
     {
       "id": "scrape",
@@ -299,6 +305,9 @@ Each task: `id`, `kind` (`shell` or `python`), `needs` (list of ids),
       "capture": "json",
       "produces": [
         "${{ params.out }}/items.jsonl"
+      ],
+      "ok_exit_codes": [
+        0
       ]
     },
     {
@@ -310,7 +319,10 @@ Each task: `id`, `kind` (`shell` or `python`), `needs` (list of ids),
       "trigger": "all_success",
       "background": false,
       "capture": "json",
-      "produces": []
+      "produces": [],
+      "ok_exit_codes": [
+        0
+      ]
     },
     {
       "id": "digest",
@@ -324,6 +336,9 @@ Each task: `id`, `kind` (`shell` or `python`), `needs` (list of ids),
       "capture": null,
       "produces": [
         "${{ params.out }}/digest.md"
+      ],
+      "ok_exit_codes": [
+        0
       ]
     }
   ]
@@ -457,7 +472,9 @@ tasks:
 
 `capture: json` on a shell step sends its standard output to
 `runs/<run-id>/<task>.stdout` instead of the log. When the step has ended
-with exit code 0, the file is read as one JSON document (UTF-8), and that
+with exit code 0 (or another of its
+[`ok_exit_codes`](#exit-codes-that-count-as-success-ok_exit_codes)), the
+file is read as one JSON document (UTF-8), and that
 value is the task's `output`: in the run report, in `when` conditions, in the
 `context["outputs"]` of Python steps and in placeholders. The task fails,
 with the reason as its error, if the output is empty, is not valid JSON
@@ -469,12 +486,51 @@ at the end.
 
 Standard error still goes to the task's log, so let the program print its
 progress there. Standard output is copied to the log when the step has ended,
-after everything standard error wrote. A step that fails has no output.
+after everything standard error wrote. A step that fails has no output; its
+error is `exit code N`, with the last line of standard error if there is one,
+and `(standard output was not read; see the task's log)`.
 
 On Windows a program may write another encoding than UTF-8 to a file. JSON
 written with ASCII escapes (the default of Python's `json.dumps`) is safe
 everywhere; otherwise set `PYTHONUTF8: "1"` or the program's own option in
 the task's `env`.
+
+### Exit codes that count as success: `ok_exit_codes`
+
+Some tools have an exit code for "finished, the result is complete, but look
+at it", and print their whole JSON all the same. By default every code but 0
+fails the task, and a failed task has no output. `ok_exit_codes` names the
+codes that count as success:
+
+```yaml
+tasks:
+  invoices:
+    shell: [invoice-extract, invoices/, --json, --quiet]
+    capture: json
+    ok_exit_codes: [0, 3]                 # 3: partial result, the JSON says which files failed
+
+  review:
+    needs: invoices
+    when: tasks.invoices.output.status == "partial"
+    shell: [notify, "${{ tasks.invoices.output.failed }} invoice(s) need a look"]
+```
+
+- With one of the listed codes the step is a `success`: `capture` reads its
+  standard output and `produces` is checked, exactly as after exit code 0.
+- The run report keeps the real code: `"status": "success", "exit_code": 3`.
+  The progress line says `success in 0.10s (exit code 3)`, and the
+  `task_succeeded` event has `exit_code`. Whether a partial result is good
+  enough is for the tasks below to decide, from the output (`when`) or from
+  `tasks.ID.status`; flowrunner does not pass the exit code on by itself.
+- Any other code fails the attempt, and `retries` applies to it.
+- The list replaces the default: with `ok_exit_codes: [3]`, exit code 0 is a
+  failure (`exit code 0, which is not in 'ok_exit_codes' (3)`).
+- A non-empty list of integers from 0 to 255, for shell steps only, and not
+  together with `background: true`. `validate --json` shows it for every
+  task (`[0]` unless the file says otherwise).
+
+The bundled [`examples/partial_result.yml`](../examples/partial_result.yml)
+runs a stand-in tool that ends with exit code 3.
 
 ### Passing values on: `${{ ... }}`
 
@@ -490,7 +546,7 @@ A placeholder is replaced when the task is about to start:
 
 Placeholders are filled in in `shell` (the string, or each item of the list),
 in the values of the task's `env`, in `cwd`, in `produces` and in
-`ready: {port: ..., file: ...}`. They are not filled in anywhere else: not in
+`ready: {port: ..., file: ..., http: ...}`. They are not filled in anywhere else: not in
 `when` (which reads the same values without the braces), not in `args` (a
 Python step gets them through `context`) and not in the top-level `env`.
 
@@ -521,6 +577,7 @@ it start. `ready` says how to tell:
 | `port: 8765` | a TCP connection to that port can be opened (on `host`, default `127.0.0.1`) |
 | `file: PATH` | the file exists (relative to the task's `cwd`) |
 | `log: REGEX` | the regular expression matches what the helper has printed so far. Its named groups become the task's output, as strings: `log: 'port (?P<port>\d+)'` gives `${{ tasks.site.output.port }}` |
+| `http: URL` | a GET request to the address (`http://` or `https://`) is answered with a 2xx status: `http: "http://127.0.0.1:8765/healthz"` (new in 0.4.1) |
 | (nothing) | it has started and is still running 0.3 seconds later |
 
 `timeout` (default 30 seconds) is how long to wait. If the helper ends before
@@ -529,6 +586,14 @@ stopped) and `retries` applies. `port` only shows that something listens
 there: if another program already has the port, the helper looks ready while
 it is in fact failing to start. `log` does not have that problem, and with a
 helper that picks a free port itself (`--port 0`) nothing can collide.
+
+`http` is for a service that listens before it can answer. The address is
+asked as it is written, about ten times a second, each request waiting up to
+2 seconds; anything but a 2xx answer (a refused connection, a 503, a
+certificate that cannot be verified) means "not yet". Redirects are followed,
+proxy settings from the environment are not used, and nothing is sent but the
+GET. Like `port`, it cannot tell the helper from another program that answers
+at that address.
 
 **When it is stopped.** As soon as every task that needs it, directly or
 through other tasks, has ended, in whatever state; a helper that nothing
@@ -550,8 +615,8 @@ helper and the processes it started are killed at once (`taskkill /F /T`).
   with `"ended_early": true` and level `warning` records it.
 - On `resume`, a helper is started again if any task below it is going to
   run. The tasks get its new output (a new port, say).
-- `timeout`, `capture` and `produces` cannot be combined with `background`,
-  and it is for shell steps only. `validate` says so.
+- `timeout`, `capture`, `produces` and `ok_exit_codes` cannot be combined
+  with `background`, and it is for shell steps only. `validate` says so.
 - Events: `helper_started` (with `pid`) and `helper_stopped` (with `pid`,
   `exit_code`, `ended_early`).
 - This is not a service manager: a helper lives inside one run and is never
@@ -560,7 +625,7 @@ helper and the processes it started are killed at once (`taskkill /F /T`).
 ### Expected files: `produces`
 
 `produces` names files, relative to the task's `cwd`, that have to exist when
-the step has ended with exit code 0. If one is missing, or is a directory,
+the step has ended with exit code 0 (or another of its `ok_exit_codes`). If one is missing, or is a directory,
 the task fails with `expected output file is missing: PATH` and `retries`
 applies. It works for shell and Python steps.
 

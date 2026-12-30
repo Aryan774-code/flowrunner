@@ -1,0 +1,40 @@
+# A tool whose exit code says "finished, but look at the result":
+#
+#   extract   prints its whole report as JSON and ends with exit code 3, because
+#             one of its three records could not be read. `ok_exit_codes` names
+#             the codes that count as success, so the report is kept.
+#   review    runs only when the report says "partial", and gets a field of it
+#
+# examples/tools/fake_extract.py is a stand-in written in Python, so the example
+# needs nothing installed.
+#
+#   flowrunner run examples/partial_result.yml
+#   flowrunner run examples/partial_result.yml --param python=python3   # no `python` command
+#   flowrunner run examples/partial_result.yml --json                   # "exit_code": 3, "status": "success"
+#
+# Without `ok_exit_codes` the task `extract` fails and has no output.
+# See docs/integration.md.
+
+name: partial_result
+description: An exit code other than 0 that counts as success.
+
+params:
+  python: python                  # the interpreter that runs the stand-in program
+
+tasks:
+  extract:
+    description: Reads three records; the second one is broken.
+    shell: ["${{ params.python }}", tools/fake_extract.py, "anvil=120.50", "lantern=n/a", "rope=14.25", --json]
+    capture: json
+    ok_exit_codes: [0, 3]
+
+  review:
+    description: Says how many records somebody has to look at.
+    needs: extract
+    when: tasks.extract.output.status == "partial"
+    shell:
+      - "${{ params.python }}"
+      - -c
+      - "import sys; print(sys.argv[1], 'record(s) to look at')"
+      - "${{ tasks.extract.output.failed }}"
+    capture: text

@@ -53,7 +53,8 @@ YAML file, one command, one SQLite file.
   [Stopping tasks](docs/reference.md#stopping-tasks).
 - `flowrunner prune` to delete old runs and their logs.
 - Runs other programs: `capture: json` makes a shell step's output the task's
-  output, `${{ tasks.scrape.output.items }}` passes a field on, `produces`
+  output, `${{ tasks.scrape.output.items }}` passes a field on,
+  `ok_exit_codes: [0, 3]` accepts a tool's "partial result" exit code, `produces`
   fails a step that did not write its file, and `background: true` keeps a
   helper process (a local server, say) for the tasks that need it and stops
   it afterwards, also on failure and Ctrl+C.
@@ -75,7 +76,7 @@ install the file:
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install flowrunner-0.4.0-py3-none-any.whl
+pip install flowrunner-0.4.1-py3-none-any.whl
 flowrunner --version
 ```
 
@@ -305,7 +306,8 @@ runners; no macOS run has completed yet, so macOS rests on code review.
   stop what is left before resuming. The lock also relies on working file
   locks, which some network file systems do not provide.
 - **Helper processes are not supervised.** One that dies is not restarted, and
-  `ready: {port: ...}` cannot tell it from another program on that port.
+  `ready: {port: ...}` and `ready: {http: ...}` cannot tell it from another
+  program on that port.
 - **A resume repeats what was running**, so steps should be safe to repeat.
   It keeps successful tasks: if a clean-up task removes something an earlier,
   successful task created, that task is not repeated.

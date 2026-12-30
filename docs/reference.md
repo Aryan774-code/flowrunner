@@ -117,13 +117,14 @@ tasks:
   server:
     shell: [python, -m, http.server, "8765", --bind, 127.0.0.1]
     background: true                  # a helper process: stays while tasks need it
-    ready: {port: 8765, timeout: 30}  # or  file: PATH  or  log: REGEX
+    ready: {port: 8765, timeout: 30}  # or  file: PATH,  log: REGEX  or  http: URL
 
   fetch:
     needs: server
     shell: [python, fetch.py, --out, "${{ params.rows }}.json", --json]
     capture: json                     # standard output becomes the task's output (or: text)
     produces: "${{ params.rows }}.json"   # a file, or a list of files, that has to exist afterwards
+    ok_exit_codes: [0, 3]             # exit codes that count as success (default: [0])
 ```
 
 ### Top-level keys
@@ -159,9 +160,10 @@ tasks:
 | `when` | expression | run only if true, see [Conditions](#conditions) |
 | `trigger` | `all_success`, `always`, `on_failure` | see [Trigger rules](#trigger-rules) |
 | `capture` | `json` or `text` | shell steps: standard output becomes the task's output, see [Running other programs](#running-other-programs) |
-| `produces` | path or list of paths | files, relative to `cwd`, that have to exist when the step has ended with exit code 0 |
+| `produces` | path or list of paths | files, relative to `cwd`, that have to exist when the step has ended successfully |
+| `ok_exit_codes` | list of integers 0 to 255 | shell steps: the exit codes that count as success (default `[0]`); the list replaces the default, so name 0 as well if it should stay a success |
 | `background` | boolean | shell steps: start a helper process and leave it running while tasks need it (default false) |
-| `ready` | mapping | with `background`: one of `port`, `file`, `log`, plus `host` (with `port`, default `127.0.0.1`) and `timeout` (seconds, default 30) |
+| `ready` | mapping | with `background`: one of `port`, `file`, `log`, `http`, plus `host` (with `port`, default `127.0.0.1`) and `timeout` (seconds, default 30) |
 
 A task id starts with a letter or `_` and consists of letters, digits, `_`
 and `-`. Unknown and duplicate keys are errors, so typos do not pass
@@ -181,9 +183,15 @@ These keys are explained with examples in
   `capture: text` keeps it as a string. Standard error goes to the log, and
   standard output is copied there when the step has ended. Output that is
   empty or not JSON fails the task.
+- **`ok_exit_codes: [0, 3]`** names the exit codes of a shell step that count
+  as success, for a tool that has a code for "finished, but look at the
+  result". With one of them the step succeeds, `capture` and `produces` apply
+  as they do after exit code 0, and the run report has the real `exit_code`.
+  Any other code fails the attempt, and `retries` applies. Not for Python
+  steps and not for helper processes.
 - **`${{ params.NAME }}` and `${{ tasks.ID.output.FIELD }}`** are replaced
   when a task starts, in `shell`, the task's `env`, `cwd`, `produces` and
-  `ready: {port, file}`. Strings are inserted as they are, other values as
+  `ready: {port, file, http}`. Strings are inserted as they are, other values as
   JSON. A placeholder without a value fails the task; one that reads a task
   which is not upstream is rejected by `validate`. `$${{` is a literal `${{`.
   `when` is evaluated before placeholders are filled in, and sees the task's
@@ -195,7 +203,8 @@ These keys are explained with examples in
   or at the end of the run if nothing is below it: also after a failure, on
   Ctrl+C and on SIGTERM. `timeout`, `capture` and `produces` cannot be
   combined with it. `ready: {log: REGEX}` makes the named groups of the match
-  the task's output.
+  the task's output; `ready: {http: URL}` waits until a GET request to the
+  address is answered with a 2xx status.
 
 ### Python steps
 
@@ -272,8 +281,8 @@ with a number, say) makes the task `failed`.
 | --- | --- |
 | `pending` | not decided yet |
 | `running` | an attempt is being executed |
-| `success` | finished with exit code 0 (and its `capture` and `produces` checks passed); for a helper process: it became ready |
-| `failed` | non-zero exit, timeout, cancellation, a failed `capture` or `produces` check, after all retries; a condition error or a placeholder without a value |
+| `success` | finished with exit code 0, or with one of its `ok_exit_codes` (and its `capture` and `produces` checks passed); for a helper process: it became ready |
+| `failed` | an exit code that does not count as success, timeout, cancellation, a failed `capture` or `produces` check, after all retries; a condition error or a placeholder without a value |
 | `skipped` | `when` was false, or an `on_failure` task had nothing to react to; downstream tasks still run |
 | `upstream_failed` | not run because a dependency failed |
 
@@ -427,7 +436,7 @@ One JSON object per line:
 ```
 
 Event names: `run_started`, `run_resumed`, `workflow_changed`, `task_started`,
-`task_retry`, `task_succeeded`, `task_failed`, `task_skipped`,
+`task_retry`, `task_succeeded` (with `exit_code` when it is not 0), `task_failed`, `task_skipped`,
 `task_upstream_failed`, `tasks_reset`, `run_interrupted`, `run_finished`,
 `helper_started` (with `pid`), `helper_stopped` (with `pid`, `exit_code`,
 `ended_early`).

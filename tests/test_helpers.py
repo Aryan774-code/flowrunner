@@ -84,13 +84,53 @@ while time.monotonic() < deadline:
 sys.exit("the helper is still listening")
 '''
 
+# An HTTP server on 127.0.0.1 whose port is open at once, but whose /healthz answers 503 for a while.
+HEALTH = '''
+import sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/healthz":
+            status = 200 if time.monotonic() >= healthy_at else 503
+        else:
+            status = 404
+        with open("requests", "a") as handle:
+            handle.write(f"{self.command} {self.path} {status}\\n")
+        body = b"ok" if status == 200 else b"no"
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+server = HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+healthy_at = time.monotonic() + float(sys.argv[2])  # counted from the moment the port is open
+Path("server.port").write_text(str(server.server_address[1]))
+server.serve_forever()
+'''
+
+# Succeeds only if the address given as the first argument answers 200 right now.
+GET = '''
+import sys, urllib.request
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(sys.argv[1], timeout=10) as response:
+    sys.exit(0 if response.status == 200 else 1)
+'''
+
 PY = {"py": sys.executable}
 LISTENING = "listening on (?P<port>[0-9]+)"
 
 
 @pytest.fixture
 def served(project: Project) -> Project:
-    for name, code in (("server.py", SERVER), ("use.py", USE), ("watch.py", WATCH)):
+    for name, code in (("server.py", SERVER), ("use.py", USE), ("watch.py", WATCH), ("health.py", HEALTH),
+                       ("get.py", GET)):
         (project.root / name).write_text(code, encoding="utf-8")
     return project
 
@@ -177,6 +217,69 @@ def test_ready_can_wait_for_a_port(served: Project) -> None:
     assert summary.ok, served.tasks(summary.run_id)
     assert served.tasks(summary.run_id)["server"].output is None
     assert assert_closed(served) == port
+
+
+def test_ready_can_wait_for_an_http_address_to_answer(served: Project) -> None:
+    port = free_port()
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", health.py, "${{ params.port }}", "2.5"]
+            background: true
+            ready: {http: "http://127.0.0.1:${{ params.port }}/healthz", timeout: 30}
+          use:
+            needs: server
+            shell: ["${{ params.py }}", get.py, "http://127.0.0.1:${{ params.port }}/healthz"]
+        """,
+        {**PY, "port": port},
+    )
+    assert summary.ok, served.tasks(summary.run_id)
+    assert served.tasks(summary.run_id)["server"].output is None
+    requests = (served.root / "requests").read_text().splitlines()
+    # The port was open long before the service was healthy: a port check would have let `use` start too early.
+    assert requests[0] == "GET /healthz 503" and requests[-2:] == ["GET /healthz 200", "GET /healthz 200"]
+    assert requests.count("GET /healthz 200") == 2  # the check that passed, and `use`
+    assert assert_closed(served) == port
+
+
+def test_an_http_address_that_never_answers_with_success_is_not_ready(served: Project) -> None:
+    port = free_port()
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", health.py, "${{ params.port }}", "0"]
+            background: true
+            ready: {http: "http://127.0.0.1:${{ params.port }}/missing", timeout: 4}
+        """,
+        {**PY, "port": port},
+    )
+    record = served.tasks(summary.run_id)["server"]
+    assert record.status == Status.FAILED
+    assert record.error == (f"helper process was not ready after 4s"
+                            f" (waiting for GET http://127.0.0.1:{port}/missing to answer with a 2xx status)")
+    assert "GET /missing 404" in (served.root / "requests").read_text()
+    assert_closed(served)
+
+    # Nothing listening at all is not ready either, and a placeholder has to give an address.
+    summary = served.run(
+        """
+        tasks:
+          sleeper:
+            shell: ["${{ params.py }}", "-c", "import time; time.sleep(60)"]
+            background: true
+            ready: {http: "${{ params.url }}", timeout: 1}
+        """,
+        {**PY, "url": f"http://127.0.0.1:{free_port()}/"},
+    )
+    error = served.tasks(summary.run_id)["sleeper"].error
+    assert error is not None and error.startswith("helper process was not ready after 1s (waiting for GET http://")
+    summary = served.run(served.root.joinpath("workflow.yml").read_text(), {**PY, "url": "ftp://127.0.0.1/x"})
+    record = served.tasks(summary.run_id)["sleeper"]
+    assert record.status == Status.FAILED
+    assert record.error == ("ready: http ${{ params.url }} gave 'ftp://127.0.0.1/x',"
+                            " expected an address starting with http:// or https://")
 
 
 def test_ready_can_wait_for_a_file_or_for_nothing(served: Project) -> None:
@@ -559,10 +662,21 @@ def test_background_and_ready_are_validated() -> None:
     def ready(spec: object) -> list[str]:
         return problems({"shell": "x", "background": True, "ready": spec})
 
-    assert ready("port 80") == ["task 't': 'ready' must be a mapping with one of 'port', 'file' and 'log'"]
+    assert ready("port 80") == ["task 't': 'ready' must be a mapping with one of 'port', 'file', 'log' and 'http'"]
     assert ready({"prot": 80}) == ["task 't': ready: unknown key 'prot'"]
     assert ready({"port": 80, "file": "f"}) == [
-        "task 't': ready: only one of 'port', 'file' and 'log' may be given, got port, file"]
+        "task 't': ready: only one of 'port', 'file', 'log' and 'http' may be given, got port, file"]
+    assert ready({"log": "x", "http": "http://127.0.0.1:1/"}) == [
+        "task 't': ready: only one of 'port', 'file', 'log' and 'http' may be given, got log, http"]
+    for bad in ("127.0.0.1:8000", "ftp://127.0.0.1/", "http://", "http:///healthz", 8000, "", "http://127.0.0.1:x/",
+                "http://exa mple/"):
+        assert ready({"http": bad}) == [
+            "task 't': ready: 'http' must be an address starting with http:// or https://"
+            " or a ${{ ... }} placeholder"], bad
+    assert ready({"http": "http://127.0.0.1:8000/", "host": "localhost"}) == [
+        "task 't': ready: 'host' is only used together with 'port'"]
+    assert ready({"http": "http://127.0.0.1:${{ tasks.other.output.port }}/"}) == [
+        "task 't': 'ready: http' refers to task 'other', which is not defined"]
     for bad in (0, 65536, True, "80", 8.5):
         assert ready({"port": bad}) == [
             "task 't': ready: 'port' must be a number from 1 to 65535 or a ${{ ... }} placeholder"], bad
@@ -576,6 +690,10 @@ def test_background_and_ready_are_validated() -> None:
     task = parse_workflow({"tasks": {"t": {"shell": "x", "background": True, "grace_period": 1, "retries": 2,
                                            "ready": {"port": 8080, "host": "localhost", "timeout": 5}}}}).tasks["t"]
     assert task.background and task.ready == Ready(port=8080, host="localhost", timeout=5.0)
+    polled = parse_workflow({"tasks": {"t": {"shell": "x", "background": True,
+                                             "ready": {"http": "https://localhost:8443/healthz"}}}}).tasks["t"]
+    assert polled.ready == Ready(http="https://localhost:8443/healthz")
+    assert polled.ready.describe() == "GET https://localhost:8443/healthz to answer with a 2xx status"
     plain = parse_workflow({"tasks": {"t": {"shell": "x", "background": True}}}).tasks["t"]
     assert plain.ready is None and Ready().describe() == "the process to start"
     assert not parse_workflow({"tasks": {"t": {"shell": "x", "background": False}}}).tasks["t"].background

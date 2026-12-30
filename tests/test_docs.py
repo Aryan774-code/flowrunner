@@ -212,9 +212,13 @@ def run_changelog_script(*arguments: str) -> "subprocess.CompletedProcess[str]":
 def test_the_release_notes_are_the_changelog_section_of_the_version() -> None:
     result = run_changelog_script(flowrunner.__version__)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith("A release about working with other programs")
+    assert result.stdout.startswith("Two additions for workflows that run other programs")
     assert "### Added" in result.stdout
-    assert "## 0.3.0" not in result.stdout and "A release about proof" not in result.stdout
+    assert "## 0.4.0" not in result.stdout and "A release about working with other programs" not in result.stdout
+
+    before = run_changelog_script("0.4.0")
+    assert before.returncode == 0 and before.stdout.startswith("A release about working with other programs")
+    assert "## 0.3.0" not in before.stdout and "A release about proof" not in before.stdout
 
     earlier = run_changelog_script("0.3.0")
     assert earlier.returncode == 0 and earlier.stdout.startswith("A release about proof")

@@ -42,7 +42,15 @@ from flowrunner.executor import (
 from flowrunner.loader import load_workflow
 from flowrunner.locks import RunLock
 from flowrunner.logs import EventLog, task_log_path
-from flowrunner.models import Status, Task, TriggerRule, Workflow, param_env_name, param_name_problems
+from flowrunner.models import (
+    Status,
+    Task,
+    TriggerRule,
+    Workflow,
+    is_http_url,
+    param_env_name,
+    param_name_problems,
+)
 from flowrunner.store import Store, utc_now
 from flowrunner.templates import TemplateError, render
 
@@ -131,7 +139,13 @@ def fill_in(task: Task, namespace: dict[str, Any]) -> Task:
                 raise TemplateError(f"ready: port {ready.port} gave {text[:40]!r}, expected a number from 1 to 65535")
             port = int(text)
         file = render(ready.file, namespace) if ready.file is not None else None
-        ready = replace(ready, port=port, file=file)
+        http = ready.http
+        if http is not None:
+            http = render(http, namespace).strip()
+            if not is_http_url(http):
+                raise TemplateError(f"ready: http {ready.http} gave {http[:80]!r},"
+                                    " expected an address starting with http:// or https://")
+        ready = replace(ready, port=port, file=file, http=http)
     return replace(
         task,
         shell=shell,
@@ -554,8 +568,11 @@ class Engine:
             duration=round(result.duration, 3),
         )
         if result.ok:
-            log.emit("task_succeeded", f"success in {result.duration:.2f}s", task=task_id,
-                     duration=round(result.duration, 3))
+            # An exit code other than 0 that the task accepts (``ok_exit_codes``) is worth a word.
+            accepted: dict[str, Any] = {"exit_code": result.exit_code} if result.exit_code else {}
+            log.emit("task_succeeded", f"success in {result.duration:.2f}s"
+                     + (f" (exit code {result.exit_code})" if accepted else ""), task=task_id,
+                     duration=round(result.duration, 3), **accepted)
         else:
             log.emit("task_failed", f"failed: {result.error}", task=task_id, level="error",
                      error=result.error, exit_code=result.exit_code, duration=round(result.duration, 3))

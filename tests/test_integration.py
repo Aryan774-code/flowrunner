@@ -55,8 +55,10 @@ PLAN: dict[str, tuple[type, ...]] = {
 }
 PLAN_TASK: dict[str, tuple[type, ...]] = {
     "id": (str,), "kind": (str,), "needs": (list,), "trigger": (str,), "background": (bool,),
-    "capture": (str, NULL), "produces": (list,),
+    "capture": (str, NULL), "produces": (list,), "ok_exit_codes": (list,),
 }
+#: What a plan's task had in 0.4.0. Fields may be added to it, never removed or changed.
+PLAN_TASK_0_4_0 = ("id", "kind", "needs", "trigger", "background", "capture", "produces")
 PROBLEMS: dict[str, tuple[type, ...]] = {
     "schema_version": (int,), "valid": (bool,), "path": (str,), "problems": (list,),
 }
@@ -101,6 +103,7 @@ def check_plan(plan: Any) -> None:
         check_fields(task, PLAN_TASK)
         assert task["kind"] in ("shell", "python") and task["capture"] in ("json", "text", None)
         assert strings(task["needs"]) and strings(task["produces"])
+        assert task["ok_exit_codes"] and all(type(code) is int for code in task["ok_exit_codes"])
     assert sorted(task["id"] for task in plan["tasks"]) == sorted(sum(plan["levels"], []))
 
 
@@ -240,14 +243,48 @@ def test_a_failed_run_is_a_partial_result_with_exit_code_1_and_resume_reports_th
     assert "already succeeded" in again.stderr
 
 
+def test_a_tool_that_ends_with_a_partial_result_code_keeps_its_report(workspace: Path) -> None:
+    plan = only_json(flow(workspace, "validate", "examples/partial_result.yml", "--json"))
+    check_plan(plan)
+    assert [task["ok_exit_codes"] for task in plan["tasks"]] == [[0, 3], [0]]
+
+    result = flow(workspace, "run", "examples/partial_result.yml", "--param", PYTHON, "--json")
+    assert result.returncode == 0, result.stderr
+    report = only_json(result)
+    check_run_report(report)
+    extract, review = report["tasks"]
+    assert (extract["status"], extract["exit_code"], extract["error"]) == ("success", 3, None)
+    assert extract["output"] == {
+        "schema_version": 1, "status": "partial", "read": 2, "failed": 1, "total": 134.75,
+        "failures": [{"record": "lantern=n/a", "reason": "the price is not a number"}]}
+    assert (review["status"], review["exit_code"], review["output"]) == ("success", 0, "1 record(s) to look at")
+    assert "extract            success in" in result.stderr and "(exit code 3)" in result.stderr
+
+    # The same tool without the key: the task fails, and the reason is not a line of its JSON.
+    text = (workspace / "examples" / "partial_result.yml").read_text(encoding="utf-8")
+    assert text.count("    ok_exit_codes: [0, 3]") == 1
+    (workspace / "examples" / "strict.yml").write_text(text.replace("    ok_exit_codes: [0, 3]", ""), encoding="utf-8")
+    strict = flow(workspace, "run", "examples/strict.yml", "--param", PYTHON, "--json", "--quiet")
+    assert strict.returncode == 1
+    extract, review = only_json(strict)["tasks"]
+    assert (extract["status"], extract["exit_code"], extract["output"]) == ("failed", 3, None)
+    assert extract["error"] == ("exit code 3: 1 of 3 record(s) could not be read"
+                                " (standard output was not read; see the task's log)")
+    assert review["status"] == "upstream_failed"
+
+
 def test_validate_prints_the_plan_or_the_problems(workspace: Path) -> None:
     result = flow(workspace, "validate", "examples/multi_tool.yml", "--json")
     assert result.returncode == 0 and result.stderr == ""
     plan = only_json(result)
     check_plan(plan)
     assert plan["levels"] == [["site"], ["scrape"], ["summarise"], ["digest"]]
-    assert plan["tasks"][0] == {"id": "site", "kind": "shell", "needs": [], "trigger": "all_success",
-                                "background": True, "capture": None, "produces": []}
+    site = plan["tasks"][0]
+    assert {name: site[name] for name in PLAN_TASK_0_4_0} == {
+        "id": "site", "kind": "shell", "needs": [], "trigger": "all_success",
+        "background": True, "capture": None, "produces": []}
+    assert set(site) - set(PLAN_TASK_0_4_0) == {"ok_exit_codes"}  # added in 0.4.1
+    assert [task["ok_exit_codes"] for task in plan["tasks"]] == [[0]] * 4
     assert plan["tasks"][1]["capture"] == "json"
     assert plan["tasks"][1]["produces"] == ["${{ params.out }}/items.jsonl"]
 

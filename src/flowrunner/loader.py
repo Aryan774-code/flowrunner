@@ -18,7 +18,16 @@ import yaml
 from flowrunner.conditions import Condition
 from flowrunner.dag import find_cycle, upstream_of
 from flowrunner.errors import ConditionError, ScheduleError, WorkflowError
-from flowrunner.models import Capture, Ready, RetryPolicy, Task, TriggerRule, Workflow, param_name_problems
+from flowrunner.models import (
+    Capture,
+    Ready,
+    RetryPolicy,
+    Task,
+    TriggerRule,
+    Workflow,
+    is_http_url,
+    param_name_problems,
+)
 from flowrunner.schedule import make_trigger
 from flowrunner.templates import TemplateError, check, has_placeholder
 
@@ -47,8 +56,9 @@ _TASK_KEYS = {
     "produces",
     "background",
     "ready",
+    "ok_exit_codes",
 }
-_READY_KEYS = {"port", "host", "file", "log", "timeout"}
+_READY_KEYS = {"port", "host", "file", "log", "http", "timeout"}
 
 
 class _Loader(yaml.SafeLoader):
@@ -312,6 +322,17 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
         problems.append(f"{label}: 'produces' must be a file path or a list of file paths")
         produces_raw = []
 
+    ok_exit_codes = spec.get("ok_exit_codes")
+    if ok_exit_codes is None:
+        ok_exit_codes = [0]
+    elif not (isinstance(ok_exit_codes, list) and ok_exit_codes
+              and all(isinstance(code, int) and not isinstance(code, bool) and 0 <= code <= 255
+                      for code in ok_exit_codes)):
+        problems.append(f"{label}: 'ok_exit_codes' must be a non-empty list of integers from 0 to 255")
+        ok_exit_codes = [0]
+    elif python is not None:
+        problems.append(f"{label}: 'ok_exit_codes' is only valid for shell steps")
+
     background = spec.get("background")
     if background is None:
         background = False
@@ -331,6 +352,7 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
             ("timeout", "a helper process runs until the tasks that need it have ended; see 'ready: {timeout: ...}'"),
             ("capture", "a helper process has not ended when the next task starts"),
             ("produces", "a helper process has not ended when the next task starts; see 'ready: {file: ...}'"),
+            ("ok_exit_codes", "a helper process is not expected to end"),
         ):
             if spec.get(key) is not None:
                 problems.append(f"{label}: '{key}' cannot be combined with 'background: true': {reason}")
@@ -356,20 +378,22 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
         produces=tuple(dict.fromkeys(produces_raw)),
         background=background,
         ready=ready,
+        ok_exit_codes=tuple(dict.fromkeys(ok_exit_codes)),
     )
 
 
 def _parse_ready(spec: Any, label: str, problems: list[str]) -> Ready | None:
     """Validate the ``ready`` block of a helper process."""
     if not isinstance(spec, dict):
-        problems.append(f"{label}: 'ready' must be a mapping with one of 'port', 'file' and 'log'")
+        problems.append(f"{label}: 'ready' must be a mapping with one of 'port', 'file', 'log' and 'http'")
         return None
     before = len(problems)
     for key in sorted(set(map(str, spec)) - _READY_KEYS):
         problems.append(f"{label}: ready: unknown key '{key}'")
-    given = [key for key in ("port", "file", "log") if spec.get(key) is not None]
+    given = [key for key in ("port", "file", "log", "http") if spec.get(key) is not None]
     if len(given) > 1:
-        problems.append(f"{label}: ready: only one of 'port', 'file' and 'log' may be given, got {', '.join(given)}")
+        problems.append(f"{label}: ready: only one of 'port', 'file', 'log' and 'http' may be given,"
+                        f" got {', '.join(given)}")
 
     port = spec.get("port")
     if port is not None:
@@ -395,10 +419,14 @@ def _parse_ready(spec: Any, label: str, problems: list[str]) -> Ready | None:
                 re.compile(pattern)
             except (re.error, RecursionError, OverflowError) as exc:
                 problems.append(f"{label}: ready: 'log' is not a valid regular expression: {exc}")
+    http = spec.get("http")
+    if http is not None and not (isinstance(http, str) and (has_placeholder(http) or is_http_url(http))):
+        problems.append(f"{label}: ready: 'http' must be an address starting with http:// or https://"
+                        " or a ${{ ... }} placeholder")
     timeout = _number(spec, "timeout", f"{label}: ready", problems, minimum=0, exclusive=True)
     if len(problems) > before:
         return None
-    return Ready(port=port, host=host, file=file, log=pattern,
+    return Ready(port=port, host=host, file=file, log=pattern, http=http,
                  timeout=float(timeout) if timeout is not None else Ready.timeout)
 
 
@@ -418,6 +446,8 @@ def templated_texts(task: Task) -> list[tuple[str, str]]:
             texts.append(("ready: port", task.ready.port))
         if task.ready.file is not None:
             texts.append(("ready: file", task.ready.file))
+        if task.ready.http is not None:
+            texts.append(("ready: http", task.ready.http))
     return texts
 
 
