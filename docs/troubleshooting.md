@@ -107,6 +107,13 @@ helper printed. Check the port or pattern in `ready`, whether the port is
 already taken, and whether the program buffers its output (a `ready: {log:
 ...}` pattern only sees what has been flushed).
 
+**`helper process was not started: port ... is already in use by another
+program`** or **`GET ... is already answered with a 2xx status by another
+program`.** Something answered at the address in `ready` before the helper was
+started, often a server left over from an earlier run. Stop it, or use another
+port. A helper that is meant to join a service that is already running needs
+`ready: {log: ...}` or no `ready` at all.
+
 **A port is still in use after flowrunner was killed.** A runner that is
 killed outright cannot stop its helper processes. Stop them yourself; to stop
 a run from another program, send SIGINT or SIGTERM (Ctrl+Break on Windows),

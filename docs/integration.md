@@ -412,7 +412,9 @@ Windows, which are the same thing there). It cannot clean up then: the tasks
 and helper processes it started keep running, and nothing records how they
 ended. `status` shows such a run as `interrupted`, and `resume` continues it,
 but a helper process left over from the killed runner is still there and may
-hold the port the new one wants. Stop it yourself before resuming.
+hold the port the new one wants. Stop it yourself before resuming; with
+`ready: {port: ...}` or `ready: {http: ...}` the resumed run fails as long as
+it answers.
 
 ## From Python
 
@@ -582,18 +584,24 @@ it start. `ready` says how to tell:
 
 `timeout` (default 30 seconds) is how long to wait. If the helper ends before
 it is ready, or is not ready in time, the attempt fails (the helper is
-stopped) and `retries` applies. `port` only shows that something listens
-there: if another program already has the port, the helper looks ready while
-it is in fact failing to start. `log` does not have that problem, and with a
-helper that picks a free port itself (`--port 0`) nothing can collide.
+stopped) and `retries` applies.
+
+`port` and `http` only show that something answers there, not that it is the
+helper. So flowrunner looks once before it starts the helper: if the port
+already accepts a connection, or the address already gives a 2xx answer, the
+helper is not started and the attempt fails with `helper process was not
+started: port 8765 on 127.0.0.1 is already in use by another program`. A
+program that takes the port in the moment after that look is not noticed.
+`log` does not depend on the port, and with a helper that picks a free port
+itself (`--port 0`) nothing can collide. (Up to version 0.4.1 there was no such
+look, and a leftover server was taken for the helper.)
 
 `http` is for a service that listens before it can answer. The address is
 asked as it is written, about ten times a second, each request waiting up to
 2 seconds; anything but a 2xx answer (a refused connection, a 503, a
 certificate that cannot be verified) means "not yet". Redirects are followed,
 proxy settings from the environment are not used, and nothing is sent but the
-GET. Like `port`, it cannot tell the helper from another program that answers
-at that address.
+GET.
 
 **When it is stopped.** As soon as every task that needs it, directly or
 through other tasks, has ended, in whatever state; a helper that nothing
