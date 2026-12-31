@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 - 2026-12-31
 
 ### Fixed
 
@@ -11,6 +11,9 @@
   a success. flowrunner now looks before it starts the helper; if something
   answers, the attempt fails with `helper process was not started: port 8765 on
   127.0.0.1 is already in use by another program`, and `retries` applies.
+- **The example `multi_tool.yml` starts its demo site at once.** The site first
+  looked up the name of the machine, which nothing needs. Where that lookup is
+  slow, as it can be on macOS, the helper was not ready after 30 seconds.
 
 ### Changes you may notice
 
