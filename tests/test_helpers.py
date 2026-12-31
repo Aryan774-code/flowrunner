@@ -89,6 +89,7 @@ HEALTH = '''
 import sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -108,7 +109,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-server = HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+class Server(HTTPServer):
+    def server_bind(self):  # without the lookup of this machine's name, which can take 30 s on macOS
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
+server = Server(("127.0.0.1", int(sys.argv[1])), Handler)
 healthy_at = time.monotonic() + float(sys.argv[2])  # counted from the moment the port is open
 Path("server.port").write_text(str(server.server_address[1]))
 server.serve_forever()
