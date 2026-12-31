@@ -20,7 +20,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 #: The one place the version is written; packaging reads it from here.
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 _EXPORTS = {
     "Engine": "flowrunner.engine",

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +89,7 @@ HEALTH = '''
 import sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -108,7 +109,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-server = HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+class Server(HTTPServer):
+    def server_bind(self):  # without the lookup of this machine's name, which can take 30 s on macOS
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
+server = Server(("127.0.0.1", int(sys.argv[1])), Handler)
 healthy_at = time.monotonic() + float(sys.argv[2])  # counted from the moment the port is open
 Path("server.port").write_text(str(server.server_address[1]))
 server.serve_forever()
@@ -280,6 +287,94 @@ def test_an_http_address_that_never_answers_with_success_is_not_ready(served: Pr
     assert record.status == Status.FAILED
     assert record.error == ("ready: http ${{ params.url }} gave 'ftp://127.0.0.1/x',"
                             " expected an address starting with http:// or https://")
+
+
+@pytest.fixture
+def leftover(served: Project) -> Iterator[int]:
+    """A server that an earlier run has left behind. Yields its port."""
+    port = free_port()
+    process = subprocess.Popen([sys.executable, "health.py", str(port), "0"], cwd=served.root)
+    try:
+        wait_for(lambda: is_open(port), "the leftover server")
+        yield port
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize(("ready", "taken"), [
+    ('{port: "${{ params.port }}"}', "port PORT on 127.0.0.1 is already in use"),
+    ('{http: "http://127.0.0.1:${{ params.port }}/healthz"}',
+     "GET http://127.0.0.1:PORT/healthz is already answered with a 2xx status"),
+])
+def test_a_leftover_server_is_not_taken_for_the_helper(served: Project, leftover: int, ready: str,
+                                                       taken: str) -> None:
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", "-c", "import time; open('started', 'w').close(); time.sleep(60)"]
+            background: true
+            ready: READY
+            retries: 1
+            retry_delay: 0
+          use:
+            needs: server
+            shell: ["${{ params.py }}", "-c", "open('used', 'w').close()"]
+        """.replace("READY", ready),
+        {**PY, "port": leftover},
+    )
+    record = served.tasks(summary.run_id)["server"]
+    assert summary.tasks == {"server": Status.FAILED, "use": Status.UPSTREAM_FAILED}
+    assert record.error == f"helper process was not started: {taken} by another program".replace("PORT", str(leftover))
+    assert (record.attempts, record.exit_code) == (2, None)
+    assert helper_events(served, summary.run_id) == []
+    assert not (served.root / "started").exists() and not (served.root / "used").exists()
+    assert is_open(leftover)  # it is somebody else's program and is left alone
+
+
+def test_a_helper_starts_behind_an_address_that_only_answers_with_an_error(served: Project, leftover: int) -> None:
+    # Such as a proxy that says 502 until the service behind it is up.
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", "-c", "import time; open('started', 'w').close(); time.sleep(60)"]
+            background: true
+            ready: {http: "http://127.0.0.1:${{ params.port }}/missing", timeout: 3}
+        """,
+        {**PY, "port": leftover},
+    )
+    assert (served.tasks(summary.run_id)["server"].error or "").startswith("helper process was not ready after 3s")
+    assert (served.root / "started").exists()
+
+
+def test_a_helper_is_retried_once_the_port_is_free(served: Project) -> None:
+    port = free_port()
+    old = subprocess.Popen([sys.executable, "health.py", str(port), "0"], cwd=served.root)
+    try:
+        wait_for(lambda: is_open(port), "the leftover server")
+        threading.Timer(1.0, old.kill).start()
+        summary = served.run(
+            """
+            tasks:
+              server:
+                shell: ["${{ params.py }}", server.py, "${{ params.port }}"]
+                background: true
+                ready: {port: "${{ params.port }}"}
+                retries: 1
+                retry_delay: 4
+              use:
+                needs: server
+                shell: ["${{ params.py }}", use.py, "${{ params.port }}"]
+            """,
+            {**PY, "port": port},
+        )
+    finally:
+        old.kill()
+        old.wait()
+    assert summary.ok, served.tasks(summary.run_id)
+    assert served.tasks(summary.run_id)["server"].attempts == 2
 
 
 def test_ready_can_wait_for_a_file_or_for_nothing(served: Project) -> None:

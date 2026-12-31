@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -382,6 +383,35 @@ def _answers(url: str) -> bool:
         return False
 
 
+def _connects(host: str, port: int) -> bool:
+    """Return whether something accepts a TCP connection there right now."""
+    try:
+        with socket.create_connection((host, port), timeout=_CONNECT_TIMEOUT):
+            return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
+def _taken(ready: Ready | None) -> str | None:
+    """Say what already passes the ``port`` or ``http`` check of a helper that is not started yet.
+
+    Whatever answers now is another program, such as a server left over from a
+    killed run. The check would take it for the helper, and the tasks would
+    talk to it.
+    """
+    if ready is None:
+        return None
+    if ready.port is not None and _connects(ready.host, int(ready.port)):
+        return f"port {ready.port} on {ready.host} is already in use"
+    if ready.http is not None:
+        address = urllib.parse.urlsplit(ready.http)
+        port = address.port or (443 if address.scheme.lower() == "https" else 80)
+        # A plain connection first: a refused one is noticed sooner that way on Windows.
+        if _connects(address.hostname or "", port) and _answers(ready.http):
+            return f"GET {ready.http} is already answered with a 2xx status"
+    return None
+
+
 def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, started: float) -> tuple[bool, Any]:
     """Check once whether a helper can be used. Return ``(ready, output)``."""
     if ready is None or (ready.port is None and ready.file is None and ready.log is None and ready.http is None):
@@ -389,11 +419,7 @@ def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, start
     if ready.http is not None:
         return _answers(ready.http), None
     if ready.port is not None:
-        try:
-            with socket.create_connection((ready.host, int(ready.port)), timeout=_CONNECT_TIMEOUT):
-                return True, None
-        except (OSError, ValueError, OverflowError):
-            return False, None
+        return _connects(ready.host, int(ready.port)), None
     if ready.file is not None:
         return (cwd / ready.file).exists(), None
     try:
@@ -424,7 +450,8 @@ def start_helper(
     owns that process from then on and has to end it with
     :func:`stop_process_tree`. In every other case the process is gone when
     this returns: it ended by itself, did not become ready within
-    ``ready.timeout`` seconds, or the run was cancelled.
+    ``ready.timeout`` seconds, or the run was cancelled. It is not started at
+    all when another program already answers where the helper is expected.
     """
     grace = DEFAULT_GRACE_PERIOD if task.grace_period is None else task.grace_period
     ready = task.ready
@@ -436,6 +463,11 @@ def start_helper(
 
     with log_path.open("a+b") as log_file:
         offset = _start_section(log_file, attempt, resume)
+        taken = _taken(ready)
+        if taken is not None:
+            return AttemptResult(ok=False, error=f"helper process was not started: {taken} by another program",
+                                 duration=time.monotonic() - started), None
+        started = time.monotonic()  # the time to become ready counts from here
         try:
             process = subprocess.Popen(
                 command,

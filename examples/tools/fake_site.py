@@ -12,6 +12,7 @@ import argparse
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 PAGES = {
     "/": {"links": ["/items/1", "/items/2", "/items/3"]},
@@ -35,11 +36,18 @@ class Handler(BaseHTTPRequestHandler):
         print("request: " + format % args, file=sys.stderr, flush=True)
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer also looks up the name of this machine here. Nothing needs it, and on macOS it can take 30 s.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)  # this machine only
+    server = Server(("127.0.0.1", args.port), Handler)  # this machine only
     print(f"serving on http://127.0.0.1:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

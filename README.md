@@ -76,7 +76,7 @@ install the file:
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install flowrunner-0.4.1-py3-none-any.whl
+pip install flowrunner-0.4.2-py3-none-any.whl
 flowrunner --version
 ```
 
@@ -306,9 +306,9 @@ jobs first, except the macOS one.
   helper may still hold its port. `status` shows such a run as `interrupted`;
   stop what is left before resuming. The lock also relies on working file
   locks, which some network file systems do not provide.
-- **Helper processes are not supervised.** One that dies is not restarted, and
-  `ready: {port: ...}` and `ready: {http: ...}` cannot tell it from another
-  program on that port.
+- **Helper processes are not supervised.** One that dies is not restarted.
+  `ready: {port: ...}` and `ready: {http: ...}` refuse to start a helper where
+  another program already answers, but cannot tell the two apart later.
 - **A resume repeats what was running**, so steps should be safe to repeat.
   It keeps successful tasks: if a clean-up task removes something an earlier,
   successful task created, that task is not repeated.

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.2 - 2026-12-31
+
+### Fixed
+
+- **A leftover server is no longer taken for the helper.** With `ready: {port:
+  ...}` or `ready: {http: ...}`, a program that already answered there, such as
+  a server left behind by a killed run, made the helper look ready although it
+  could not start. The next tasks talked to the old server and the run ended as
+  a success. flowrunner now looks before it starts the helper; if something
+  answers, the attempt fails with `helper process was not started: port 8765 on
+  127.0.0.1 is already in use by another program`, and `retries` applies.
+- **The example `multi_tool.yml` starts its demo site at once.** The site first
+  looked up the name of the machine, which nothing needs. Where that lookup is
+  slow, as it can be on macOS, the helper was not ready after 30 seconds.
+
+### Changes you may notice
+
+- A workflow whose helper joins a service that is already running (for example
+  `docker compose up` for containers that are up) now fails if `ready` asks for
+  the port or address of that service. Use `ready: {log: ...}` there, or leave
+  `ready` out.
+
 ## 0.4.1 - 2026-12-31
 
 Two additions for workflows that run other programs, found by running real
