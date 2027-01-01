@@ -204,7 +204,9 @@ These keys are explained with examples in
   Ctrl+C and on SIGTERM. `timeout`, `capture` and `produces` cannot be
   combined with it. `ready: {log: REGEX}` makes the named groups of the match
   the task's output; `ready: {http: URL}` waits until a GET request to the
-  address is answered with a 2xx status.
+  address is answered with a 2xx status. `ready: {file: PATH}` waits until the
+  file appears or is written again: a file that was there before the helper
+  started does not count, and is never removed.
 
 ### Python steps
 

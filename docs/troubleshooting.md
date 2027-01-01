@@ -105,7 +105,11 @@ directory flowrunner was started in.
 ready`.** The log of the task (`flowrunner logs RUN_ID TASK`) has what the
 helper printed. Check the port or pattern in `ready`, whether the port is
 already taken, and whether the program buffers its output (a `ready: {log:
-...}` pattern only sees what has been flushed).
+...}` pattern only sees what has been flushed). If the message ends with `that
+file was there before the helper started, and the helper has not written it`,
+the file in `ready` is from an earlier run, and the helper only creates it when
+it is missing. Let the helper write it each time, or delete it before the helper
+starts.
 
 **`helper process was not started: port ... is already in use by another
 program`** or **`GET ... is already answered with a 2xx status by another
