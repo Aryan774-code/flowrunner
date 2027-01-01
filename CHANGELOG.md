@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.3 - 2027-01-01
+
+### Fixed
+
+- **After a resume, a task waits for the helper even when the task between them is
+  kept.** With `server <- a <- b`, where `a` had succeeded and `b` had not, the
+  resume started `server` and `b` at the same moment, so `b` could fail because
+  nothing answered yet. `b` now waits until `server` is ready, and is
+  `upstream_failed` if `server` does not start.
+- **`ready: {file: ...}` no longer takes a file of an earlier run for a sign that
+  the helper is ready.** The next tasks started at once and could read the old
+  file, for example the port of a server that was gone. The file now has to
+  appear, or be written again, after the helper was started.
+
+### Changes you may notice
+
+- A helper that writes its `ready` file only when the file is missing is not ready
+  when the file is already there, and fails after `timeout`. The error says so. Let
+  it write the file each time, or delete the file first. flowrunner never deletes
+  it.
+
 ## 0.4.2 - 2026-12-31
 
 ### Fixed

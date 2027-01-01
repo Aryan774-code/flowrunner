@@ -412,8 +412,23 @@ def _taken(ready: Ready | None) -> str | None:
     return None
 
 
-def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, started: float) -> tuple[bool, Any]:
-    """Check once whether a helper can be used. Return ``(ready, output)``."""
+def _file_state(ready: Ready | None, cwd: Path) -> tuple[int, int, int] | None:
+    """Return what changes when the file of ``ready: {file: ...}`` is written, or None without a file."""
+    if ready is None or ready.file is None:
+        return None
+    try:
+        found = (cwd / ready.file).stat()
+    except (OSError, ValueError):
+        return None
+    return found.st_mtime_ns, found.st_size, found.st_ino
+
+
+def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, started: float,
+              old_file: tuple[int, int, int] | None) -> tuple[bool, Any]:
+    """Check once whether a helper can be used. Return ``(ready, output)``.
+
+    ``old_file`` is the :func:`_file_state` from before the helper was started.
+    """
     if ready is None or (ready.port is None and ready.file is None and ready.log is None and ready.http is None):
         return time.monotonic() - started >= _SETTLE_SECONDS, None
     if ready.http is not None:
@@ -421,7 +436,7 @@ def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, start
     if ready.port is not None:
         return _connects(ready.host, int(ready.port)), None
     if ready.file is not None:
-        return (cwd / ready.file).exists(), None
+        return _file_state(ready, cwd) not in (None, old_file), None
     try:
         with log_path.open("rb") as handle:
             handle.seek(offset)
@@ -467,6 +482,9 @@ def start_helper(
         if taken is not None:
             return AttemptResult(ok=False, error=f"helper process was not started: {taken} by another program",
                                  duration=time.monotonic() - started), None
+        # A file from an earlier run says nothing about this helper. It is not
+        # removed: it may be somebody's data, named by mistake.
+        old_file = _file_state(ready, cwd)
         started = time.monotonic()  # the time to become ready counts from here
         try:
             process = subprocess.Popen(
@@ -496,7 +514,7 @@ def start_helper(
                 result.error = (f"helper process ended before it was ready (exit code {exit_code})"
                                 + (f": {detail}" if detail else ""))
                 break
-            is_ready, output = _is_ready(ready, cwd, log_path, offset, started)
+            is_ready, output = _is_ready(ready, cwd, log_path, offset, started, old_file)
             if is_ready:
                 result.ok = True
                 result.output = output
@@ -507,6 +525,8 @@ def start_helper(
                 break
             if time.monotonic() >= deadline:
                 result.timed_out = True
+                if old_file is not None and _file_state(ready, cwd) == old_file:
+                    waiting_for += "; that file was there before the helper started, and the helper has not written it"
                 result.error = f"helper process was not ready after {deadline - started:g}s (waiting for {waiting_for})"
                 break
             time.sleep(_POLL_SECONDS)

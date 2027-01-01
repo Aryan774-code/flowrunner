@@ -212,9 +212,10 @@ def run_changelog_script(*arguments: str) -> "subprocess.CompletedProcess[str]":
 def test_the_release_notes_are_the_changelog_section_of_the_version() -> None:
     result = run_changelog_script(flowrunner.__version__)
     assert result.returncode == 0, result.stderr
-    assert "A leftover server is no longer taken for the helper" in result.stdout
+    assert "After a resume, a task waits for the helper" in result.stdout
     assert "### Fixed" in result.stdout
-    assert "## 0.4.1" not in result.stdout and "Two additions for workflows" not in result.stdout
+    assert "## 0.4.2" not in result.stdout
+    assert "A leftover server is no longer taken for the helper" not in result.stdout
 
     latest = run_changelog_script("0.4.1")
     assert latest.returncode == 0
