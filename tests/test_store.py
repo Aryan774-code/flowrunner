@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,39 @@ def test_database_uses_wal_a_busy_timeout_and_a_schema_version(tmp_path: Path) -
         assert opened._conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     with Store(path) as again:  # opening twice changes nothing
         assert again._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def hold_outside_wal(path: Path) -> sqlite3.Connection:
+    """Create a database that is not in WAL mode yet and keep a write transaction open in it."""
+    connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    connection.execute("CREATE TABLE other (x)")
+    connection.execute("BEGIN IMMEDIATE")
+    return connection
+
+
+def test_opening_waits_while_another_process_opens_the_new_database(tmp_path: Path) -> None:
+    # SQLite gives up on the switch to WAL at once, whatever the busy timeout is.
+    path = tmp_path / "flowrunner.db"
+    connection = hold_outside_wal(path)
+    release = threading.Timer(0.5, connection.close)
+    release.start()
+    try:
+        with Store(path) as opened:
+            assert opened.journal_mode == "wal"
+            assert opened.list_runs() == []
+    finally:
+        release.join()
+
+
+def test_opening_gives_up_when_the_database_stays_locked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("flowrunner.store.BUSY_TIMEOUT_SECONDS", 0.2)
+    path = tmp_path / "flowrunner.db"
+    connection = hold_outside_wal(path)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            Store(path)
+    finally:
+        connection.close()
 
 
 def test_a_database_from_before_versions_were_stored_is_adopted(tmp_path: Path) -> None:

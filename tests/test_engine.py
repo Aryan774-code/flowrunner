@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
+from pathlib import Path
 
 import pytest
 import yaml
@@ -200,6 +203,92 @@ def test_shell_steps_as_command_line_and_argv(project: Project) -> None:
     assert tasks["exits"].error == "exit code 3: bad input"
     assert tasks["not_found"].error.startswith("could not start process")
     assert tasks["line"].output is None
+
+
+def test_blank_lines_around_a_shell_command_do_not_matter(project: Project) -> None:
+    summary = project.run(yaml.safe_dump({"tasks": {"a": {"shell": "\n  \necho it ran\n\n", "capture": "text"}}}))
+    assert "it ran" in project.tasks(summary.run_id)["a"].output
+
+
+def test_line_breaks_that_a_placeholder_brings_into_a_shell_command(project: Project) -> None:
+    summary = project.run(
+        """
+        tasks:
+          several: {shell: "echo ${{ params.text }}"}
+          one: {shell: "echo ${{ params.ends_in_a_line_break }}"}
+        """,
+        {"text": "one\necho two > two.txt", "ends_in_a_line_break": "one\n"},
+    )
+    several = project.tasks(summary.run_id)["several"]
+    assert summary.tasks["one"] == Status.SUCCESS
+    if os.name == "nt":
+        assert several.status == Status.FAILED
+        assert several.error.startswith("could not start process: 'shell' has more than one line")
+        assert "'&&'" in several.error and several.exit_code is None
+        assert not (project.root / "two.txt").exists()
+        assert "one" not in project.task_log(summary.run_id, "several").splitlines()
+    else:
+        assert several.status == Status.SUCCESS
+        assert (project.root / "two.txt").exists()
+
+
+def make_program(folder: Path, name: str) -> None:
+    """Put a small program that succeeds into ``folder``; it is started without its ``.exe`` on Windows."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", folder / f"{name}.exe")
+    else:
+        (folder / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (folder / name).chmod(0o755)
+
+
+@pytest.mark.parametrize("task", [
+    {"shell": ["tools/flowrunner-test-tool"]},
+    {"shell": ["./flowrunner-test-tool"], "cwd": "tools"},
+    {"shell": ["../tools/flowrunner-test-tool"], "cwd": "elsewhere"},
+])
+def test_a_relative_program_is_found_from_the_working_directory_of_the_task(project: Project, task: dict) -> None:
+    # Not from the directory flowrunner was started in, which is another one here.
+    make_program(project.root / "tools", "flowrunner-test-tool")
+    (project.root / "elsewhere").mkdir()
+    summary = project.run(yaml.safe_dump({"tasks": {"a": task}}))
+    assert summary.ok, project.tasks(summary.run_id)["a"].error
+
+
+@pytest.mark.parametrize("name", ["PATH", pytest.param("Path", marks=pytest.mark.skipif(
+    os.name != "nt", reason="another variable where names are case-sensitive"))])
+def test_a_program_is_looked_up_with_the_path_of_the_task(project: Project, name: str) -> None:
+    make_program(project.root / "tools", "flowrunner-test-tool")
+    path = os.pathsep.join([str(project.root / "missing"), str(project.root / "tools"), os.environ["PATH"]])
+    summary = project.run(yaml.safe_dump({
+        "tasks": {
+            "without": {"shell": ["flowrunner-test-tool"]},
+            "with": {"shell": ["flowrunner-test-tool"], "env": {name: path}},
+        },
+    }))
+    assert summary.tasks == {"without": Status.FAILED, "with": Status.SUCCESS}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="elsewhere there are no folders that come before the PATH")
+def test_the_path_comes_before_the_folders_of_windows(project: Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    for folder in ("alias", "tools"):
+        (project.root / folder).mkdir()
+    (project.root / "alias" / "whoami.exe").touch()  # as the Microsoft Store does for `python`
+    shutil.copy(system / "hostname.exe", project.root / "tools" / "whoami.exe")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(project.root / "alias"), str(project.root / "tools"),
+                                                os.environ["PATH"]]))
+    summary = project.run(yaml.safe_dump({"tasks": {"a": {"shell": ["whoami"], "capture": "text"}}}))
+    output = project.tasks(summary.run_id)["a"].output
+    assert summary.ok and "\\" not in output  # the name of the computer, and not "domain\\user"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows also looks in its own directories")
+def test_a_program_of_windows_is_found_when_the_path_of_the_task_lacks_it(project: Project) -> None:
+    summary = project.run(yaml.safe_dump({
+        "tasks": {"a": {"shell": ["whoami"], "env": {"PATH": str(project.root)}}},
+    }))
+    assert summary.ok, project.tasks(summary.run_id)["a"].error
 
 
 WITH_GATE = """

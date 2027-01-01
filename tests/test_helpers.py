@@ -603,6 +603,35 @@ def test_a_ready_file_rewritten_with_the_same_text_counts(served: Project, tmp_p
             process.wait()
 
 
+def start_one(project: Project, tmp_path: Path, shell: "str | tuple[str, ...]", ready: Ready) -> Any:
+    """Start one helper, stop it again and return the result."""
+    task = Task(id="server", shell=shell, background=True, ready=ready, grace_period=0)
+    result, process = start_helper(task, env=dict(os.environ), cwd=project.root, log_path=tmp_path / "server.log",
+                                   attempt=1, cancel=threading.Event())
+    if process is not None:
+        process.kill()
+        process.wait()
+    return result
+
+
+def test_ready_log_sees_plain_line_ends(project: Project, tmp_path: Path) -> None:
+    # What print() writes on Windows; written as bytes, so that it is the same everywhere.
+    code = (r"import sys, time; sys.stdout.buffer.write(b'url http://127.0.0.1:1/\r\nup\r\n');"
+            " sys.stdout.flush(); time.sleep(60)")
+    result = start_one(project, tmp_path, (sys.executable, "-c", code),
+                       Ready(log=r"(?m)^url (?P<url>.*)$\nup$", timeout=10))
+    assert result.ok, result.error
+    assert result.output == {"url": "http://127.0.0.1:1/"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only cmd.exe stops at the first line")
+def test_a_helper_command_with_several_lines_is_not_started_on_windows(project: Project, tmp_path: Path) -> None:
+    result = start_one(project, tmp_path, "echo one > one.txt\necho two", Ready(log="two", timeout=10))
+    assert not result.ok
+    assert result.error.startswith("could not start process: 'shell' has more than one line")
+    assert not (project.root / "one.txt").exists()
+
+
 # -- resume ----------------------------------------------------------------------------
 
 
