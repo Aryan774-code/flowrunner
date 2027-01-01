@@ -335,11 +335,12 @@ class Engine:
                 )
 
             futures: dict[Future[AttemptResult], str] = {}
+            kept_results = {task_id for task_id in order if status[task_id] == Status.SUCCESS}
             pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="flowrunner")
             try:
                 while True:
                     self._schedule(workflow, run_id, params, order, upstream, status, attempts, outputs, futures, pool,
-                                   log, cancel, run_dir, resume, revivable, helpers)
+                                   log, cancel, run_dir, resume, revivable, helpers, kept_results)
                     if not futures:
                         break
                     # A timed wait keeps Ctrl+C responsive on Windows, where an untimed
@@ -406,11 +407,14 @@ class Engine:
         resume: int,
         revivable: set[str],
         helpers: _Helpers,
+        kept_results: set[str],
     ) -> None:
         """Resolve every task that can be decided now; submit the runnable ones.
 
         ``revivable`` holds the tasks that were skipped before this resume and
         have not been decided again yet. Everything below them waits.
+        ``kept_results`` holds the tasks that succeeded before this resume and
+        have not been run again.
         """
         submitted = set(futures.values())
         progressed = True
@@ -422,7 +426,9 @@ class Engine:
                 task = workflow.tasks[task_id]
                 if revivable and not revivable.isdisjoint(upstream[task_id]):
                     continue  # a kept result above this task may still be withdrawn
+                restarted = self._helpers_behind(workflow, task_id, status, kept_results)
                 failed = [need for need in task.needs if status[need] in Status.BLOCKING]
+                failed = failed or [helper for helper in restarted if status[helper] in Status.BLOCKING]
                 if failed and task.trigger == TriggerRule.ALL_SUCCESS:
                     self._revived(run_id, task_id, order, upstream, status, attempts, outputs, log, revivable)
                     status[task_id] = Status.UPSTREAM_FAILED
@@ -436,7 +442,7 @@ class Engine:
                 # Clean-up style tasks wait for everything upstream. Their direct
                 # dependencies can be blocked while a sibling branch is still busy.
                 awaited = task.needs if task.trigger == TriggerRule.ALL_SUCCESS else upstream[task_id]
-                if not all(status[other] in Status.FINISHED for other in awaited):
+                if not all(status[other] in Status.FINISHED for other in (*awaited, *restarted)):
                     continue
                 if task.trigger == TriggerRule.ON_FAILURE and not failed:
                     revivable.discard(task_id)  # skipped again: what follows it is still valid
@@ -505,6 +511,28 @@ class Engine:
                                      resume, helpers)
                 futures[future] = task_id
                 submitted.add(task_id)
+                kept_results.discard(task_id)
+
+    @staticmethod
+    def _helpers_behind(workflow: Workflow, task_id: str, status: dict[str, str], kept_results: set[str]) -> list[str]:
+        """Return the helpers that ``task_id`` reaches only through kept results, in workflow order.
+
+        ``needs`` alone is not enough after a resume: with ``server <- a <- b``
+        and ``a`` kept, nothing else makes ``b`` wait until ``server``, which
+        was started again, can be used.
+        """
+        found: set[str] = set()
+        seen: set[str] = set()
+        open_ids = [task_id]
+        while open_ids:
+            for need in workflow.tasks[open_ids.pop()].needs:
+                if need in seen or need not in kept_results or status[need] != Status.SUCCESS:
+                    continue
+                seen.add(need)
+                open_ids.append(need)
+                found.update(other for other in workflow.tasks[need].needs
+                             if workflow.tasks[other].background and other not in kept_results)
+        return [other for other in workflow.tasks if other in found]
 
     def _revived(
         self,
