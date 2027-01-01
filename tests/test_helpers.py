@@ -544,6 +544,65 @@ def test_a_port_placeholder_has_to_give_a_port_number(served: Project) -> None:
     assert record.error == "ready: port ${{ params.port }} gave 'eighty', expected a number from 1 to 65535"
 
 
+# -- a ready file from an earlier run ------------------------------------------------------
+
+
+def test_a_ready_file_of_an_earlier_run_does_not_count(served: Project) -> None:
+    (served.root / "server.port").write_text("1", encoding="utf-8")
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", server.py]
+            env: {START_DELAY: "0.5"}
+            background: true
+            ready: {file: server.port}
+          use:
+            needs: server
+            shell: ["${{ params.py }}", "-c", "import subprocess, sys; sys.exit(subprocess.call([sys.executable, 'use.py', open('server.port').read()]))"]
+        """,
+        PY,
+    )
+    assert summary.ok, served.tasks(summary.run_id)
+    assert_closed(served)
+
+
+def test_a_ready_file_that_the_helper_leaves_as_it_was_is_named_in_the_error(served: Project) -> None:
+    kept = served.root / "kept.txt"
+    kept.write_text("mine", encoding="utf-8")
+    summary = served.run(
+        """
+        tasks:
+          server:
+            shell: ["${{ params.py }}", server.py]
+            background: true
+            ready: {file: kept.txt, timeout: 3}
+        """,
+        PY,
+    )
+    assert summary.tasks == {"server": Status.FAILED}
+    error = served.tasks(summary.run_id)["server"].error
+    assert error.startswith("helper process was not ready after 3s (waiting for ")
+    assert error.endswith("; that file was there before the helper started, and the helper has not written it)")
+    assert kept.read_text(encoding="utf-8") == "mine"  # never removed: it may be somebody's data
+
+
+def test_a_ready_file_rewritten_with_the_same_text_counts(served: Project, tmp_path: Path) -> None:
+    (served.root / "up").write_text("x", encoding="utf-8")
+    code = "import time; time.sleep(0.3); open('up', 'w').write('x'); time.sleep(60)"
+    task = Task(id="server", shell=(sys.executable, "-c", code), background=True,
+                ready=Ready(file="up", timeout=30), grace_period=0)
+    result, process = start_helper(task, env=dict(os.environ), cwd=served.root, log_path=tmp_path / "server.log",
+                                   attempt=1, cancel=threading.Event())
+    try:
+        assert result.ok, result.error
+        assert result.duration >= 0.3
+    finally:
+        if process is not None:
+            process.kill()
+            process.wait()
+
+
 # -- resume ----------------------------------------------------------------------------
 
 
@@ -629,6 +688,67 @@ def test_a_resume_starts_the_helper_for_a_kept_task_that_is_run_again(served: Pr
     assert (served.root / "starts").read_text() == "xx"
     reset = [event for event in served.events(first.run_id) if event["event"] == "tasks_reset"]
     assert [event["rerun"] for event in reset] == [["use"]]
+    assert_closed(served)
+
+
+# The resumed tasks reach the helper only through `middle`, which succeeded and is kept.
+CHAIN = """
+tasks:
+  server:
+    shell: ["${{ params.py }}", "${{ params.server }}"]
+    env: {START_DELAY: "1"}
+    background: true
+    ready: {file: server.port, timeout: 30}
+  middle:
+    needs: server
+    shell: ["${{ params.py }}", "-c", "pass"]
+  gate:
+    needs: middle
+    shell: ["${{ params.py }}", "-c", "import pathlib, sys; sys.exit(not pathlib.Path('go').exists())"]
+  use:
+    needs: gate
+    shell: ["${{ params.py }}", "-c", "import subprocess, sys; sys.exit(subprocess.call([sys.executable, 'use.py', open('server.port').read()]))"]
+"""
+
+
+def test_a_resumed_task_waits_for_the_helper_above_a_kept_task(served: Project) -> None:
+    workflow = served.load(CHAIN)
+    engine = served.engine()
+    params = {**PY, "server": "server.py"}
+    first = engine.run(workflow, params)
+    assert first.tasks == {"server": Status.SUCCESS, "middle": Status.SUCCESS, "gate": Status.FAILED,
+                           "use": Status.UPSTREAM_FAILED}
+    (served.root / "go").write_text("x", encoding="utf-8")
+    second = engine.resume(first.run_id)
+    assert second.ok, served.tasks(first.run_id)
+    resumed = [(event["event"], event["task"]) for event in served.events(first.run_id)
+               if event["event"] in ("helper_started", "task_started")]
+    assert resumed[-3:] == [("helper_started", "server"), ("task_started", "gate"), ("task_started", "use")]
+    assert ("task_started", "middle") not in resumed[3:]
+    assert_closed(served)
+
+
+def test_a_helper_that_fails_on_resume_blocks_the_tasks_below_a_kept_task(served: Project) -> None:
+    workflow = served.load(CHAIN + """
+  cleanup:
+    needs: middle
+    trigger: always
+    shell: ["${{ params.py }}", "-c", "pass"]
+  alarm:
+    needs: gate
+    trigger: on_failure
+    shell: ["${{ params.py }}", "-c", "open('alarm', 'a').write('x')"]
+""")
+    engine = served.engine()
+    first = engine.run(workflow, {**PY, "server": "server.py"})
+    assert first.tasks["middle"] == first.tasks["cleanup"] == first.tasks["alarm"] == Status.SUCCESS
+    (served.root / "go").write_text("x", encoding="utf-8")
+    second = engine.resume(first.run_id, params={"server": "missing.py"})
+    assert second.tasks == {"server": Status.FAILED, "middle": Status.SUCCESS, "gate": Status.UPSTREAM_FAILED,
+                            "use": Status.UPSTREAM_FAILED, "cleanup": Status.SUCCESS, "alarm": Status.SUCCESS}
+    assert served.tasks(first.run_id)["gate"].error == "upstream failed: server"
+    third = engine.resume(first.run_id, params={"server": "server.py"})
+    assert third.ok, served.tasks(first.run_id)
     assert_closed(served)
 
 
