@@ -52,6 +52,12 @@ _HTTP_TIMEOUT = 2.0
 #: Asks the address as written: no proxy from the environment, which would not reach a loopback address.
 _HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+#: Why a ``shell`` string with more than one line is refused on Windows, and what to write instead.
+MULTI_LINE_SHELL = (
+    "'shell' has more than one line, and cmd.exe on Windows runs only the first one. Put the commands on one line"
+    " with '&&' between them ('shell: >' folds lines into one), make them separate tasks, or write one command as a list"
+)
+
 
 @dataclass
 class AttemptResult:
@@ -237,6 +243,50 @@ def missing_files(task: Task, cwd: Path) -> list[str]:
     return [path for path in task.produces if not (cwd / path).is_file()]
 
 
+def command_lines(command: str) -> list[str]:
+    """Return the lines of a ``shell`` string that are not blank."""
+    return [line for line in re.split(r"[\r\n]+", command) if line.strip()]
+
+
+def _as_windows_needs_it(command: str | list[str], env: dict[str, str], cwd: Path) -> str | list[str]:
+    """Return ``command`` so that it means on Windows what it means elsewhere. Other systems: unchanged.
+
+    cmd.exe stops reading at the first line break, even when nothing came
+    before it. And Windows looks for the program of a list with the working
+    directory and the ``PATH`` of flowrunner itself, not with those of the task,
+    and before the ``PATH`` in the folder of the Python that runs flowrunner.
+    Raises ``ValueError`` for a string with more than one line.
+    """
+    if os.name != "nt":
+        return command
+    if isinstance(command, str):
+        lines = command_lines(command)
+        if len(lines) > 1:
+            raise ValueError(MULTI_LINE_SHELL)
+        return lines[0] if lines else command
+    return [_find_program(command[0], env, cwd), *command[1:]]
+
+
+def _find_program(program: str, env: dict[str, str], cwd: Path) -> str:
+    """Return the path of a program on Windows, or ``program`` when Windows itself has to look for it."""
+    if os.path.splitdrive(program)[0]:
+        return program
+    if "/" in program or "\\" in program:
+        return os.path.abspath(os.path.join(cwd, program))
+    path = ""
+    for name, value in env.items():  # `Path` and `PATH` are one variable on Windows; the last one counts
+        if name.upper() == "PATH":
+            path = value
+    file_name = program if os.path.splitext(program)[1] else f"{program}.exe"
+    for folder in path.split(os.pathsep):
+        folder = folder.strip('"')
+        found = os.path.abspath(os.path.join(cwd, folder, file_name))
+        # An empty file is one of the aliases of the Microsoft Store, which may only open the store.
+        if folder and os.path.isfile(found) and os.path.getsize(found) > 0:
+            return found
+    return program
+
+
 def run_attempt(
     task: Task,
     *,
@@ -292,7 +342,7 @@ def run_attempt(
             if stdout_path is not None:
                 stdout_file = stdout_path.open("wb")  # emptied for every attempt
             process = subprocess.Popen(
-                command,
+                _as_windows_needs_it(command, env, cwd),
                 shell=use_shell,
                 cwd=cwd,
                 env=env,
@@ -301,7 +351,7 @@ def run_attempt(
                 stderr=subprocess.STDOUT if stdout_file is None else log_file,
                 **popen_kwargs,
             )
-        except (OSError, ValueError) as exc:  # ValueError: a null byte in an argument or variable
+        except (OSError, ValueError) as exc:  # ValueError: a null byte, or several lines on Windows
             payload_path.unlink(missing_ok=True)
             return AttemptResult(ok=False, error=f"could not start process: {exc}", duration=time.monotonic() - started)
         finally:
@@ -440,7 +490,7 @@ def _is_ready(ready: Ready | None, cwd: Path, log_path: Path, offset: int, start
     try:
         with log_path.open("rb") as handle:
             handle.seek(offset)
-            text = handle.read(_READY_LOG_BYTES).decode("utf-8", errors="replace")
+            text = handle.read(_READY_LOG_BYTES).decode("utf-8", errors="replace").replace("\r\n", "\n")
     except OSError:
         return False, None
     match = re.search(ready.log or "", text)
@@ -488,7 +538,7 @@ def start_helper(
         started = time.monotonic()  # the time to become ready counts from here
         try:
             process = subprocess.Popen(
-                command,
+                _as_windows_needs_it(command, env, cwd),
                 shell=isinstance(command, str),
                 cwd=cwd,
                 env=env,

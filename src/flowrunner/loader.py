@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ import yaml
 from flowrunner.conditions import Condition
 from flowrunner.dag import find_cycle, upstream_of
 from flowrunner.errors import ConditionError, ScheduleError, WorkflowError
+from flowrunner.executor import MULTI_LINE_SHELL, command_lines
 from flowrunner.models import (
     Capture,
     Ready,
@@ -29,7 +31,7 @@ from flowrunner.models import (
     param_name_problems,
 )
 from flowrunner.schedule import make_trigger
-from flowrunner.templates import TemplateError, check, has_placeholder
+from flowrunner.templates import TemplateError, check, has_placeholder, without_placeholders
 
 _TASK_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 _PYTHON_TARGET = re.compile(r"[A-Za-z_][\w.]*:[A-Za-z_][\w.]*")
@@ -248,6 +250,8 @@ def _parse_task(task_id: Any, spec: Any, problems: list[str]) -> Task | None:
             shell = tuple(shell)
         elif not (isinstance(shell, str) and shell.strip()):
             problems.append(f"{label}: 'shell' must be a command string or a non-empty list of strings")
+        elif os.name == "nt" and len(command_lines(without_placeholders(shell))) > 1:
+            problems.append(f"{label}: {MULTI_LINE_SHELL}")
     if python is not None and not (isinstance(python, str) and _PYTHON_TARGET.fullmatch(python)):
         problems.append(f"{label}: 'python' must look like 'package.module:callable'")
 
