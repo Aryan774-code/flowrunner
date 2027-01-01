@@ -71,7 +71,8 @@ workflow.yml
 | Background processes stopped after an attempt | yes | yes | no |
 | Helper processes stopped when the run ends | SIGTERM, `grace_period`, SIGKILL | the same | `taskkill /F /T` at once |
 | Signals to flowrunner handled like Ctrl+C | SIGTERM, SIGHUP | SIGTERM, SIGHUP | Ctrl+Break |
-| `shell:` string runs through | `/bin/sh` | `/bin/sh` | `cmd.exe` |
+| `shell:` string runs through | `/bin/sh` | `/bin/sh` | `cmd.exe`, one line only |
+| The program of a `shell:` list is looked up by | the system, in the task's `cwd` and `PATH` | the same | flowrunner, in the same places; then Windows |
 
 On macOS, signalling a process group that only holds processes which have
 ended but have not been collected yet is refused with "operation not

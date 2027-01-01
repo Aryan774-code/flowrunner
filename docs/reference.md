@@ -170,6 +170,19 @@ and `-`. Unknown and duplicate keys are errors, so typos do not pass
 silently. Numbers must be finite: `timeout: .inf` is rejected. `validate`
 reports every problem in one pass.
 
+A `shell` string has to be one line on Windows, because `cmd.exe` runs only the
+first line of several. `validate` and `run` refuse more than one there. Put the
+commands on one line with `&&` between them (`shell: >` folds lines into one),
+make them separate tasks, or write one command as a list. Blank lines do not
+count. When a placeholder brings in the line break, the attempt fails and nothing
+is started.
+
+The first item of a `shell` list is the program. With a slash in it
+(`.venv/Scripts/python.exe`) it is relative to the task's `cwd`; a bare name
+(`python`) is looked up with the `PATH` the task runs with. On Windows, only the
+ending `.exe` may be left out, and a program that is not in that `PATH` is looked
+for in the usual places of Windows.
+
 With `retry_delay: 10` and `retry_jitter: 0.2` the first retry waits between
 8 and 12 seconds, chosen at random; the result never exceeds `retry_max_delay`.
 
@@ -266,6 +279,9 @@ changes them for the tasks that run again.
 Supported: `and`, `or`, `not`, comparisons (`== != < <= > >=`, `in`, `not in`,
 `is`, `is not`), attribute and index lookups, string, number and list literals
 and `true`, `false`, `null`. There are no function calls and no arithmetic.
+`is` is true for two equal values of the same type (whole numbers and decimals
+count as one type); `null`, `true` and `false` are only themselves, so `1 is true`
+is false where `1 == true` is true.
 A lookup of a missing key gives `null`. A condition may only refer to tasks
 that are upstream of it, which `validate` checks. A computed id
 (`tasks[params.x]`) cannot be checked in advance and gives `null` if that
@@ -414,9 +430,9 @@ catch-up for runs missed while the scheduler was not running.
 
 The database uses SQLite's write-ahead log, so `status` can read while a run
 writes; expect `flowrunner.db-wal` and `flowrunner.db-shm` next to it while it
-is open. A statement waits up to 30 seconds for another process. The schema
-version is stored in the file, and a database written by a newer flowrunner is
-refused instead of being misread.
+is open. Opening it, and every statement, waits up to 30 seconds for another
+process. The schema version is stored in the file, and a database written by a
+newer flowrunner is refused instead of being misread.
 
 A task whose id is a device name on Windows (`nul`, `con`, `prn`, `aux`,
 `com1`, `lpt1` and so on) has its files named with a leading `~`
