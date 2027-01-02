@@ -40,6 +40,11 @@ def has_placeholder(text: str) -> bool:
     return any(not match.group(1) for match in _PLACEHOLDER.finditer(text))
 
 
+def without_placeholders(text: str) -> str:
+    """Return ``text`` with an ``x`` in the place of every placeholder to fill in."""
+    return _PLACEHOLDER.sub(lambda match: match.group(0) if match.group(1) else "x", text)
+
+
 def _reference(source: str) -> Condition:
     """Parse the inside of a placeholder and make sure it is a plain lookup."""
     text = source.strip()

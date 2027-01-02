@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from flowrunner.conditions import Condition
@@ -42,6 +44,36 @@ NAMESPACE = {
 )
 def test_evaluation(expression: str, expected: bool) -> None:
     assert Condition(expression).evaluate(NAMESPACE) is expected
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("params.region is 'north'", True),
+        ("params.region is not 'north'", False),
+        ("params.region is 'south'", False),
+        ("tasks.clean.status is 'success'", True),
+        ("params.rows is 5000", True),
+        ("params.rows is 5000.0", True),
+        ("params.rows is '5000'", False),
+        ("params.tags is ['a', 'b']", True),
+        # null, true and false are only themselves.
+        ("params.one is true", False),
+        ("params.one is not true", True),
+        ("params.archive is true", True),
+        ("params.zero is false", False),
+        ("params.nothing is null", True),
+        ("params.region is not null", True),
+    ],
+)
+def test_is_compares_values_and_types_not_objects(expression: str, expected: bool) -> None:
+    # Read from JSON, as in a run: none of these strings is the same object as the one in the expression.
+    namespace = json.loads("""{
+        "params": {"region": "north", "rows": 5000, "tags": ["a", "b"], "archive": true, "nothing": null,
+                   "one": 1, "zero": 0},
+        "tasks": {"clean": {"status": "success"}}
+    }""")
+    assert Condition(expression).evaluate(namespace) is expected
 
 
 @pytest.mark.parametrize(

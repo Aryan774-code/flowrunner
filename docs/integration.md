@@ -578,7 +578,7 @@ it start. `ready` says how to tell:
 | --- | --- |
 | `port: 8765` | a TCP connection to that port can be opened (on `host`, default `127.0.0.1`) |
 | `file: PATH` | the file exists (relative to the task's `cwd`) |
-| `log: REGEX` | the regular expression matches what the helper has printed so far. Its named groups become the task's output, as strings: `log: 'port (?P<port>\d+)'` gives `${{ tasks.site.output.port }}` |
+| `log: REGEX` | the regular expression matches what the helper has printed so far (lines end in `\n`, on Windows too). Its named groups become the task's output, as strings: `log: 'port (?P<port>\d+)'` gives `${{ tasks.site.output.port }}` |
 | `http: URL` | a GET request to the address (`http://` or `https://`) is answered with a 2xx status: `http: "http://127.0.0.1:8765/healthz"` (new in 0.4.1) |
 | (nothing) | it has started and is still running 0.3 seconds later |
 

@@ -34,6 +34,16 @@ ROOT_NAMES = frozenset({"params", "env", "tasks"})
 _HYPHENATED = re.compile(r"\b((?:params|env|tasks)(?:\.\w+)*)\.(\w+(?:-\w+)+)")
 _LITERAL_NAMES: dict[str, Any] = {"true": True, "false": False, "null": None, "none": None}
 
+
+def _is(left: Any, right: Any) -> bool:
+    """``is`` by value: two equal strings are not always one object, so Python's own ``is`` depends on chance."""
+    if any(side is None or isinstance(side, bool) for side in (left, right)):
+        return left is right
+    numbers = (int, float)
+    same_type = type(left) is type(right) or (isinstance(left, numbers) and isinstance(right, numbers))
+    return same_type and bool(left == right)
+
+
 _COMPARATORS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
     ast.Eq: operator.eq,
     ast.NotEq: operator.ne,
@@ -43,8 +53,8 @@ _COMPARATORS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
     ast.GtE: operator.ge,
     ast.In: lambda left, right: left in right,
     ast.NotIn: lambda left, right: left not in right,
-    ast.Is: operator.is_,
-    ast.IsNot: operator.is_not,
+    ast.Is: _is,
+    ast.IsNot: lambda left, right: not _is(left, right),
 }
 
 _ALLOWED_NODES: tuple[type[ast.AST], ...] = (

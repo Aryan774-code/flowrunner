@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.4.4 - 2027-01-01
+
+Most of these fixes are for Windows.
+
+### Fixed
+
+- **A `shell:` string with several lines no longer runs only its first line on
+  Windows.** `cmd.exe` stops reading at the first line break, so a `shell: |`
+  block with three commands ran one of them and the task was a success. Such a
+  string is now refused on Windows, and the message says what to write instead. A
+  string that began with a blank line ran nothing at all; it runs now. Linux and
+  macOS always ran every line and still do.
+- **The program of a `shell:` list is looked up for the task on Windows too.** A
+  relative path such as `.venv/Scripts/python.exe` was searched from the directory
+  flowrunner was started in, so it was not found, or the file of that name in
+  another project ran. It is now relative to the task's `cwd`. A bare name such as
+  `python` is looked up with the `PATH` the task runs with. A `PATH` in `env` was
+  ignored, and in a virtual environment `python` was the one outside it.
+- **`is` and `is not` in `when` compare values.** `tasks.build.status is 'success'`
+  was false after a success, and `is not` was true, because the two strings were
+  not the same object in memory.
+- **`ready: {log: ...}` sees `\n` at the end of a line on Windows.** The pattern saw
+  `\r\n`, so one that ended in `$` did not match, and a group such as `(?P<url>.+)`
+  had a `\r` at its end.
+- **Several flowrunner processes can start at once in a new state directory.** One of
+  them could stop with `database is locked` without waiting. It now waits up to 30
+  seconds, as it does everywhere else.
+
+### Changes you may notice
+
+- On Windows, `validate`, `run`, `resume` and `schedule` refuse a workflow that has a
+  `shell:` string with more than one line. Put the commands on one line with `&&`
+  between them, make them separate tasks, or write one command as a list. When the
+  line break comes from a placeholder, the attempt fails and nothing is started.
+- On Windows, a relative program in a `shell:` list is no longer searched from the
+  directory flowrunner was started in, and the `PATH` comes before the folders of
+  Windows and of the Python that runs flowrunner. So `[python, ...]` in an active
+  virtual environment now runs the Python of that environment, with its packages.
+- A condition with `is` or `is not` between two texts or numbers can give another
+  result than before: the one it reads like.
+- On Windows, a `ready: {log: ...}` pattern that contains `\r\n` does not match any
+  more. Write `\n`, or `\r?\n` for older versions too.
+
 ## 0.4.3 - 2027-01-01
 
 ### Fixed

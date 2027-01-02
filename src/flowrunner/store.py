@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,13 +143,30 @@ class Store:
                 )
             # WAL lets `status` read while a run writes. Where it is not available
             # (some network file systems) SQLite keeps the previous mode.
-            self.journal_mode = str(self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+            self.journal_mode = self._use_wal()
             self._conn.executescript(_SCHEMA)
             if version < SCHEMA_VERSION:  # new, or created before versions were stored
                 self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:  # e.g. the file is not a database
             self._conn.close()
             raise
+
+    def _use_wal(self) -> str:
+        """Switch to the write-ahead log and return the journal mode in use.
+
+        When several processes open a new database at once, SQLite answers this
+        statement with "database is locked" without the busy timeout, so the
+        waiting is done here.
+        """
+        deadline = time.monotonic() + BUSY_TIMEOUT_SECONDS
+        while True:
+            try:
+                return str(self._conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower()
+            except sqlite3.OperationalError as exc:
+                # The low byte is the primary code; the others tell kinds of "busy" apart.
+                if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.02)
 
     # -- lifecycle ---------------------------------------------------------
 

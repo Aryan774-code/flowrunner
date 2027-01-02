@@ -27,6 +27,7 @@ The usual ones:
 | `unknown key 'retrys'` | a typo; keys are checked strictly, see the [reference](reference.md#task-keys) |
 | `duplicate key 'build' on line 12` | the same key twice in one mapping; YAML would silently keep the last |
 | `exactly one of 'shell' and 'python' is required` | a task has neither or both |
+| `'shell' has more than one line, and cmd.exe on Windows runs only the first one` | several commands in one `shell` string, on Windows; the message lists what to write instead |
 | `needs unknown task 'x'` | a misspelt task id in `needs` |
 | `dependency cycle: a -> b -> a` | the tasks need each other; the path is shown |
 | `'python' must look like 'package.module:callable'` | a `:` separates module and function, not a `.` |
@@ -60,16 +61,17 @@ dictionaries, lists, strings, numbers, booleans or `None`; pass paths to
 large data instead of the data.
 
 **`could not start process`.** For a `shell:` list the first item must be a
-program that can be found. On Windows, commands built into the shell (`echo`,
-`dir`) need the string form.
+program that can be found: with a slash in it relative to the task's `cwd`,
+otherwise in the `PATH` of the task. On Windows, commands built into the shell
+(`echo`, `dir`) need the string form.
 
 **`timed out after 30s`.** The limit is per attempt. Raise `timeout`, or
 find out what the step was doing with `flowrunner logs RUN_ID TASK`.
 
 **A shell step works on Linux and fails on Windows** (or the other way
 round). A `shell:` string is given to the platform shell: `/bin/sh` on Linux
-and macOS, `cmd.exe` on Windows. Use a Python step or the list form for
-workflows that have to run everywhere.
+and macOS, `cmd.exe` on Windows, which takes one line only. Use a Python step or
+the list form for workflows that have to run everywhere.
 
 **A task was killed without warning on Windows.** That is how it works
 there: no SIGTERM, no `grace_period`. See

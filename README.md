@@ -76,7 +76,7 @@ install the file:
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install flowrunner-0.4.3-py3-none-any.whl
+pip install flowrunner-0.4.4-py3-none-any.whl
 flowrunner --version
 ```
 
@@ -321,8 +321,8 @@ jobs first, except the macOS one.
   case-insensitive file systems (Windows, macOS by default). Avoid them there.
 - **Cron is local time only**, has no `@reboot`, no seconds field and no
   `L`/`W`/`#` extensions. Timeouts are per attempt.
-- **Shell strings are passed to the platform shell as written.** Do not build
-  them from untrusted input; see [SECURITY.md](SECURITY.md).
+- **Shell strings are passed to the platform shell as written** (on Windows,
+  one line only). Never build them from untrusted input: [SECURITY.md](SECURITY.md).
 
 ## License
 

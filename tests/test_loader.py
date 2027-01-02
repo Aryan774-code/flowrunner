@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -278,3 +279,23 @@ def test_grace_period_is_read_from_the_workflow() -> None:
     assert tasks["b"].grace_period is None
     with pytest.raises(WorkflowError, match="'grace_period' must be a number >= 0"):
         parse_workflow({"tasks": {"a": {"shell": "echo", "grace_period": -1}}})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only cmd.exe stops at the first line")
+def test_a_shell_string_with_several_lines_is_refused_on_windows() -> None:
+    found = problems("tasks:\n  a:\n    shell: |\n      echo one\n\n      echo two\n  b: {shell: echo b}\n")
+    assert len(found) == 1
+    assert found[0].startswith("task 'a': 'shell' has more than one line, and cmd.exe on Windows runs only the first")
+    for way_out in ("'&&'", "'shell: >'", "separate tasks", "as a list"):
+        assert way_out in found[0]
+
+
+@pytest.mark.parametrize("shell", ["|\n      echo one\n", ">\n      echo one &&\n      echo two\n",
+                                   '"\\n\\n  echo one\\n\\n"', '"echo ${{\\n params.x\\n}}"'])
+def test_a_shell_string_with_one_line_is_valid_however_it_is_written(shell: str) -> None:
+    assert parse(f"tasks:\n  a:\n    shell: {shell}\n").tasks["a"].kind == "shell"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="refused on Windows")
+def test_a_shell_string_with_several_lines_is_valid_elsewhere() -> None:
+    assert parse("tasks:\n  a:\n    shell: |\n      echo one\n      echo two\n").tasks["a"].kind == "shell"
