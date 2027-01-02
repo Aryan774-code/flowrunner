@@ -25,7 +25,7 @@ from conftest import Project
 from flowrunner import engine as engine_module
 from flowrunner.engine import _Helpers
 from flowrunner.errors import WorkflowError
-from flowrunner.executor import start_helper
+from flowrunner.executor import start_helper, stop_process_tree
 from flowrunner.loader import parse_workflow
 from flowrunner.logs import EventLog
 from flowrunner.models import Ready, Status, Task
@@ -445,6 +445,58 @@ def test_a_helper_is_stopped_as_soon_as_nothing_below_it_is_left(served: Project
     assert names.index(("helper_stopped", "server")) < names.index(("task_succeeded", "watch"))
 
 
+@pytest.mark.parametrize(("below", "states"), [
+    ("use: {needs: server, python: 'steps:fail', when: params.go}", {"use": Status.SKIPPED}),
+    ("use: {needs: server, python: 'steps:fail', trigger: on_failure}", {"use": Status.SKIPPED}),
+    ("use: {needs: server, python: 'steps:fail', when: 'tasks.server.output.port < 1'}",
+     {"use": Status.FAILED}),  # the port is a string, so the condition cannot be evaluated
+    ("use: {needs: server, python: 'steps:fail'}\n  never: {needs: use, python: 'steps:fail'}",
+     {"use": Status.FAILED, "never": Status.UPSTREAM_FAILED}),
+])
+def test_a_helper_is_stopped_when_what_is_left_below_it_does_not_run(
+    served: Project, below: str, states: dict[str, str]
+) -> None:
+    """`watch` only succeeds if the helper goes away while the run goes on."""
+    (served.root / "use.done").touch()  # `watch` need not wait for anything but the port
+    watch = WATCH.replace('Path("use.done")', 'Path("server.port")')
+    (served.root / "watch.py").write_text(watch, encoding="utf-8")
+    summary = served.run(f"""
+params: {{go: false}}
+tasks:
+  server:
+    shell: ["${{{{ params.py }}}}", server.py]
+    background: true
+    ready: {{log: '{LISTENING}'}}
+  {below}
+  watch:
+    shell: ["${{{{ params.py }}}}", watch.py]
+""", PY)
+    assert summary.tasks == {"server": Status.SUCCESS, "watch": Status.SUCCESS, **states}
+    assert [event["event"] for event in helper_events(served, summary.run_id)] == ["helper_started", "helper_stopped"]
+
+
+def test_a_helper_is_kept_for_a_task_that_runs_later(served: Project) -> None:
+    """One task below the helper is skipped at once, the other one waits for something else first."""
+    summary = served.run(
+        f"""
+        params: {{go: false}}
+        tasks:
+          server:
+            shell: ["${{{{ params.py }}}}", server.py]
+            background: true
+            ready: {{log: '{LISTENING}'}}
+          skipped: {{needs: server, python: "steps:fail", when: params.go}}
+          before: {{needs: skipped, python: "steps:sleep", args: {{seconds: 0.5}}}}
+          use:
+            needs: [server, before]
+            shell: ["${{{{ params.py }}}}", use.py, "${{{{ tasks.server.output.port }}}}"]
+        """,
+        PY,
+    )
+    assert summary.ok, served.tasks(summary.run_id)
+    assert [event["event"] for event in helper_events(served, summary.run_id)] == ["helper_started", "helper_stopped"]
+
+
 def test_a_helper_nothing_depends_on_stays_until_the_run_ends(served: Project) -> None:
     summary = served.run(
         f"""
@@ -609,8 +661,7 @@ def start_one(project: Project, tmp_path: Path, shell: "str | tuple[str, ...]", 
     result, process = start_helper(task, env=dict(os.environ), cwd=project.root, log_path=tmp_path / "server.log",
                                    attempt=1, cancel=threading.Event())
     if process is not None:
-        process.kill()
-        process.wait()
+        stop_process_tree(process, 0)
     return result
 
 
@@ -647,6 +698,39 @@ def test_a_helper_batch_file_gets_no_value_it_would_run(project: Project) -> Non
     server = project.tasks(summary.run_id)["server"]
     assert server.status == Status.FAILED and "serve.cmd is a batch file" in server.error
     assert "PWNED" not in server.error and not (project.root / "PWNED.txt").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows starts batch files through cmd.exe")
+@pytest.mark.parametrize("folder", ["x&ver&y", "R&D", "plain"])
+def test_a_helper_batch_file_starts_whatever_its_folder_is_called(
+    project: Project, tmp_path: Path, folder: str
+) -> None:
+    (tmp_path / folder).mkdir()
+    (tmp_path / folder / "serve.cmd").write_bytes(b"@echo off\r\necho up %~1\r\nping -n 30 127.0.0.1 > nul\r\n")
+    result = start_one(project, tmp_path, (f"{folder}/serve.cmd", "here"), Ready(log=r"\A(?P<text>.*)\n", timeout=20))
+    assert result.ok, result.error
+    assert result.output == {"text": "up here"}
+
+
+def test_a_line_of_an_earlier_start_does_not_make_a_helper_ready(project: Project, tmp_path: Path) -> None:
+    """The first start ends and leaves a process behind, which then prints what `ready` waits for.
+
+    Only on Windows: elsewhere that process is stopped, and the second start does not wait for it.
+    """
+    go, done = tmp_path / "go", tmp_path / "done"
+    left = (f"import pathlib, time\nwhile not pathlib.Path({str(go)!r}).exists(): time.sleep(0.02)\n"
+            f"print('old line' * 40 + '\\nlistening', flush=True)\npathlib.Path({str(done)!r}).touch()")
+    first = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {left!r}]); sys.exit(1)"
+    assert not start_one(project, tmp_path, (sys.executable, "-c", first), Ready(log="listening", timeout=20)).ok
+    second = (f"import pathlib, time\npathlib.Path({str(go)!r}).touch()\n"
+              f"deadline = time.monotonic() + LIMIT\n"
+              f"while not pathlib.Path({str(done)!r}).exists() and time.monotonic() < deadline: time.sleep(0.02)\n"
+              "print('my own line: listening', flush=True)\ntime.sleep(60)")
+    second = second.replace("LIMIT", "20" if os.name == "nt" else "0")
+    result = start_one(project, tmp_path, (sys.executable, "-c", second),
+                       Ready(log=r"(?m)^(?P<line>.*listening)$", timeout=40))
+    assert result.ok, result.error
+    assert result.output == {"line": "my own line: listening"}
 
 
 # -- resume ----------------------------------------------------------------------------

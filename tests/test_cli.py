@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -216,6 +217,37 @@ def test_an_edited_schedule_is_used_from_the_next_run_on(
 
 # What a file or a pipe gets: characters that the code page of Windows does not have.
 TEXT = "\u20b9 250 \u2713 \u65e5\u672c \u00e9"
+
+
+@pytest.mark.parametrize("reads_all", [False, True])
+def test_a_reader_that_goes_away_is_not_an_error(tmp_path: Path, reads_all: bool) -> None:
+    """``flowrunner logs ... | head``: Windows reports a closed pipe as "Invalid argument"."""
+    (tmp_path / "chatty.py").write_text("def run():\n    print('a line\\n' * 100_000)\n", encoding="utf-8")
+    (tmp_path / "w.yml").write_text("tasks: {a: {python: 'chatty:run'}}", encoding="utf-8")
+    assert run_cli("run", tmp_path / "w.yml", "-q", "--state-dir", tmp_path / "state") == 0
+    run_id = next((tmp_path / "state" / "runs").iterdir()).name
+    process = subprocess.Popen([sys.executable, "-m", "flowrunner", "logs", run_id, "--state-dir", tmp_path / "state"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert process.stdout is not None and process.stderr is not None
+    with process.stdout, process.stderr:
+        assert process.stdout.readline().split() == [b"==>", b"a", b"<=="]
+        if reads_all:
+            assert process.stdout.read().count(b"a line") == 100_000
+        else:
+            process.stdout.close()
+        assert process.stderr.read() == b""
+    assert process.wait(timeout=60) == (0 if reads_all else 1)
+
+
+def test_an_invalid_argument_that_is_not_about_the_output_is_reported(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def fail(_: object) -> int:
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(cli, "load_workflow", fail)
+    assert run_cli("validate", tmp_path / "w.yml") == 2
+    assert "error: [Errno 22] Invalid argument" in capsys.readouterr().err
 
 
 def run_program(*arguments: str | Path, **variables: str) -> "subprocess.CompletedProcess[bytes]":

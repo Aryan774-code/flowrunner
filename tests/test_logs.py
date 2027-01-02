@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from conftest import Project
 from flowrunner.cli import main
 from flowrunner.logs import attempt_sections, read_log
 from flowrunner.models import Status
+from test_capture import LEAVES_A_PROCESS
 
 WORKFLOW = """
 tasks:
@@ -90,6 +93,51 @@ def test_attempt_header_starts_on_its_own_line(project: Project) -> None:
     command = f'"{sys.executable}" partial.py'
     summary = project.run(f"tasks: {{a: {{shell: '{command}', retries: 1, retry_delay: 0}}}}")
     assert project.task_log(summary.run_id, "a") == "--- attempt 1 ---\npartial\n--- attempt 2 ---\npartial"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="elsewhere such a process is stopped with its attempt")
+@pytest.mark.parametrize("again", ["attempt", "resume"])
+def test_a_process_left_by_an_earlier_attempt_does_not_write_into_a_later_section(
+    project: Project, capsys: pytest.CaptureFixture[str], again: str
+) -> None:
+    (project.root / "step.py").write_text(LEAVES_A_PROCESS, encoding="utf-8")
+    summary = project.run(f"""
+        tasks:
+          step: {{shell: ["${{{{ params.py }}}}", step.py], retries: {1 if again == "attempt" else 0}, retry_delay: 0}}
+        """, {"py": sys.executable})
+    header = "--- attempt 2 ---"
+    if again == "resume":
+        summary = project.engine().resume(summary.run_id)
+        header = "--- attempt 1 (resume 1) ---"
+    assert summary.ok, project.tasks(summary.run_id)["step"].error
+    assert project.task_log(summary.run_id, "step").splitlines() == ["--- attempt 1 ---", "first", header, "result"]
+    assert logs(project, summary.run_id, "step", "--attempt", "2" if again == "attempt" else "1") == 0
+    assert capsys.readouterr().out == f"{header}\nresult\n"
+    names = {path.name for path in (project.state_dir / "runs" / summary.run_id).iterdir()}
+    assert names == {"events.jsonl", "run.lock", "step.log"}
+
+
+def test_a_log_that_somebody_reads_gets_the_next_attempt(project: Project) -> None:
+    """On Windows a log that is open cannot always be replaced; the attempt is then added to it as it is."""
+    (project.root / "step.py").write_text(
+        "import os, sys\nprint('attempt', os.environ['FLOWRUNNER_ATTEMPT'])\nsys.exit(1)\n", encoding="utf-8")
+    summary = project.run('tasks: {step: {shell: ["${{ params.py }}", step.py]}}', {"py": sys.executable})
+    path = project.state_dir / "runs" / summary.run_id / "step.log"
+    with path.open("rb"):
+        assert not project.engine().resume(summary.run_id).ok
+    assert project.task_log(summary.run_id, "step").splitlines() == [
+        "--- attempt 1 ---", "attempt 1", "--- attempt 1 (resume 1) ---", "attempt 1"]
+    names = {found.name for found in path.parent.iterdir()}
+    assert names == {"events.jsonl", "run.lock", "step.log"}
+
+
+def test_programs_of_a_posix_shell_can_write_to_the_log(project: Project) -> None:
+    """The programs of Git Bash write nothing to a handle that can only append."""
+    shell = shutil.which("sh")
+    if shell is None:
+        pytest.skip("no sh here")
+    summary = project.run('tasks: {a: {shell: ["${{ params.sh }}", "-c", "echo one; echo two | cat >&2"]}}', {"sh": shell})
+    assert project.task_log(summary.run_id, "a").splitlines() == ["--- attempt 1 ---", "one", "two"]
 
 
 def test_reading_logs_with_foreign_bytes_and_line_endings(tmp_path: Path) -> None:

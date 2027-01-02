@@ -353,6 +353,62 @@ def test_what_the_author_wrote_for_a_batch_file_is_passed_on(project: Project) -
     assert summary.ok and 'got "red & blue (50%)"' in output and "next green" in output
 
 
+#: Folder names that mean something to cmd.exe. The first ones would run a command of their own.
+ODD_FOLDERS = ["x&ver&y", "R&D", "R & D", "app(1)", "a,b", "a;b", "v=1", "a^b", "a%b", "50% off 20%", "!x!", "it's",
+               "Prog (x86)", "\u00e9t\u00e9"]
+
+
+@on_windows
+@pytest.mark.parametrize("folder", [*ODD_FOLDERS, "plain"])
+def test_a_batch_file_starts_whatever_its_folder_is_called(project: Project, folder: str) -> None:
+    write_batch_file(project.root / folder / "tool.cmd")
+    write_batch_file(project.root / folder.replace(";", "") / "tool.cmd")  # PATH has a ";" between its folders
+    program = str(project.root / folder / "tool.cmd")
+    summary = project.run(yaml.safe_dump({"tasks": {
+        "cwd": {"shell": ["./tool.cmd", VALUE, "two"], "cwd": folder, "capture": "text"},
+        "cwd_filled_in": {"shell": [".\\tool.cmd", "one", "two"], "cwd": "${{ params.folder }}", "capture": "text"},
+        "relative": {"shell": [f"{folder}/tool.cmd", "one", "two"], "capture": "text"},
+        "absolute": {"shell": [program, "one", "two"], "capture": "text"},
+        "slashes": {"shell": [program.replace("\\", "/"), "one", "two"], "capture": "text"},
+        "filled_in": {"shell": ["${{ params.program }}", "one", "two"], "capture": "text"},
+        "found": {"shell": ["tool.cmd", "one", "two"], "env": {"PATH": folder.replace(";", "")}, "capture": "text"},
+        "no_arguments": {"shell": ["./tool.cmd"], "cwd": folder},
+    }}), {"value": "one", "folder": folder, "program": program})
+    tasks = project.tasks(summary.run_id)
+    no_arguments = tasks.pop("no_arguments")
+    assert {name: (task.error, task.output) for name, task in tasks.items()} == {
+        name: (None, "got one\nbare one\nnext two") for name in tasks}
+    assert no_arguments.error is None
+    assert (project.root / folder / "ran.txt").exists()
+
+
+@on_windows
+@pytest.mark.parametrize("folder", ["a%FR_SET%b", "%fr_set%", "a%CD%b", "%x%FR_SET%y"])
+def test_a_batch_file_in_a_folder_that_cmd_would_rename_is_not_started(
+    project: Project, folder: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FR_SET", "other")
+    write_batch_file(project.root / folder / "tool.cmd")
+    write_batch_file(project.root / folder.upper().replace("%FR_SET%", "other") / "tool.cmd")
+    (project.root / folder / "step.py").write_text("print('fine')", encoding="utf-8")
+    summary = project.run(yaml.safe_dump({"tasks": {
+        "batch": {"shell": ["./tool.cmd"], "cwd": folder},
+        "python": {"shell": [sys.executable, "step.py"], "cwd": folder},
+    }}))
+    assert summary.tasks == {"batch": Status.FAILED, "python": Status.SUCCESS}
+    error = project.tasks(summary.run_id)["batch"].error
+    assert error.startswith("could not start process: task 'batch': the path of the batch file in 'shell' has %")
+    assert "Rename the folder" in error
+    assert not list(project.root.rglob("ran.txt"))
+
+
+@on_windows
+def test_percent_signs_around_no_variable_are_part_of_the_name(project: Project) -> None:
+    write_batch_file(project.root / "a%FR_NOT_SET%b" / "tool.cmd")
+    assert project.run("tasks: {a: {shell: [./tool.cmd], cwd: 'a%FR_NOT_SET%b'}}").ok
+    assert (project.root / "a%FR_NOT_SET%b" / "ran.txt").exists()
+
+
 def test_any_other_program_gets_a_value_whole(project: Project) -> None:
     value = 'a&b|c<d>e^f%PATH%"g"(h)\nnext line'
     code = "import json, sys; print(json.dumps(sys.argv[1:]))"
@@ -384,6 +440,17 @@ def test_the_env_of_a_task_wins_whatever_the_case_of_its_name(
     tasks = project.tasks(summary.run_id)
     assert [tasks[name].output for name in ("task", "workflow", "own")] == ["task", "workflow", "own"]
     assert [summary.tasks[name] for name in ("exact", "upper", "unset")] == ["success", "success", "skipped"]
+
+
+@on_windows
+@pytest.mark.parametrize(("condition", "expected"), [
+    ("'FR_REGION' in env", "success"), ("'Fr_Region' in env", "success"), ("'fr_region' in env", "success"),
+    ("'fr_region' not in env", "skipped"), ("'FR_REGION_2' in env", "skipped"), ("5 in env", "skipped"),
+])
+def test_in_env_finds_a_name_whatever_its_case(project: Project, condition: str, expected: str) -> None:
+    summary = project.run(yaml.safe_dump({"env": {"Fr_Region": "eu"}, "tasks": {
+        "a": {"python": "steps:add", "args": {"a": 1, "b": 1}, "when": condition}}}))
+    assert summary.tasks == {"a": expected}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="one variable on Windows")
