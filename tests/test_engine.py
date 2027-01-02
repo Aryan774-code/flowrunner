@@ -291,6 +291,115 @@ def test_a_program_of_windows_is_found_when_the_path_of_the_task_lacks_it(projec
     assert summary.ok, project.tasks(summary.run_id)["a"].error
 
 
+# -- values passed to batch files ------------------------------------------------------
+
+on_windows = pytest.mark.skipif(os.name != "nt", reason="only Windows starts batch files through cmd.exe")
+VALUE = "${{ params.value }}"
+
+
+def write_batch_file(path: Path) -> None:
+    """A batch file that says it ran and uses its first argument twice, the second time without quotes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"@echo off\r\necho ran> \"%~dp0ran.txt\"\r\necho got %1\r\necho bare %~1\r\necho next %~2\r\n")
+
+
+@on_windows
+@pytest.mark.parametrize("value", [
+    "hello&echo.x>PWNED.txt", "two words&echo.x>PWNED.txt", "a\nb", "a\rb", "a|b", "a<b", "a>b", "a^b", "%PATH%",
+    'a"b', "x) else (echo.x",
+])
+def test_a_value_that_a_batch_file_would_run_is_refused(project: Project, value: str) -> None:
+    write_batch_file(project.root / "tool.cmd")
+    task = {"shell": ["./tool.cmd", "--title", f"v={VALUE}", "--prod"]}
+    summary = project.run(yaml.safe_dump({"tasks": {"a": task}}), {"value": value})
+    error = project.tasks(summary.run_id)["a"].error
+    assert summary.tasks == {"a": Status.FAILED}
+    assert error.startswith(f"could not start process: task 'a': the value of v={VALUE} in 'shell' has")
+    assert "tool.cmd is a batch file" in error and "Start the real .exe or python" in error
+    assert value not in error
+    assert not (project.root / "ran.txt").exists() and not (project.root / "PWNED.txt").exists()
+
+
+@on_windows
+@pytest.mark.parametrize(("program", "env"), [
+    ("tools/TOOL.BAT", {}), ("TOOL.Cmd", {"PATH": "tools"}), ("./tools/tool.cmd ", {}), ("${{ params.program }}", {}),
+])
+def test_a_batch_file_is_known_however_it_is_named(project: Project, program: str, env: dict) -> None:
+    write_batch_file(project.root / "tools" / "tool.cmd")
+    write_batch_file(project.root / "tools" / "tool.bat")
+    summary = project.run(yaml.safe_dump({"tasks": {"a": {"shell": [program, VALUE], "env": env}}}),
+                          {"value": "a&b", "program": "tools/tool.cmd"})
+    assert "is a batch file" in str(project.tasks(summary.run_id)["a"].error)
+    assert not (project.root / "tools" / "ran.txt").exists()
+
+
+@on_windows
+@pytest.mark.parametrize("value", ["plain", "two words", "https://example.com/a?b=1", "C:\\Users\\me\\file.txt",
+                                   "50 (net", "\u00e9t\u00e9", "!x!", "--flag=1", "[1, 2]"])
+def test_an_ordinary_value_reaches_a_batch_file(project: Project, value: str) -> None:
+    write_batch_file(project.root / "Program Files (x86)" / "tool.cmd")
+    summary = project.run(yaml.safe_dump({"tasks": {"a": {"shell": ["${{ params.program }}", VALUE, "--prod"]}}}),
+                          {"value": value, "program": "./Program Files (x86)/tool.cmd"})
+    assert summary.ok, project.tasks(summary.run_id)["a"].error
+    assert (project.root / "Program Files (x86)" / "ran.txt").exists()
+
+
+@on_windows
+def test_what_the_author_wrote_for_a_batch_file_is_passed_on(project: Project) -> None:
+    write_batch_file(project.root / "tool.cmd")
+    summary = project.run(yaml.safe_dump({"tasks": {
+        "a": {"shell": ["./tool.cmd", "red & blue (50%)", VALUE], "capture": "text"}}}), {"value": "green"})
+    output = project.tasks(summary.run_id)["a"].output
+    assert summary.ok and 'got "red & blue (50%)"' in output and "next green" in output
+
+
+def test_any_other_program_gets_a_value_whole(project: Project) -> None:
+    value = 'a&b|c<d>e^f%PATH%"g"(h)\nnext line'
+    code = "import json, sys; print(json.dumps(sys.argv[1:]))"
+    summary = project.run(yaml.safe_dump({"tasks": {
+        "a": {"shell": [sys.executable, "-c", code, VALUE, "--prod"], "capture": "json"}}}), {"value": value})
+    assert project.tasks(summary.run_id)["a"].output == [value, "--prod"]
+
+
+# -- names of environment variables ------------------------------------------------------
+
+
+@on_windows
+def test_the_env_of_a_task_wins_whatever_the_case_of_its_name(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FR_REGION", "process")
+    summary = project.run(
+        """
+        env: {Fr_Region: workflow, flowrunner_task: mine}
+        tasks:
+          task: {python: "steps:read_env", args: {name: FR_REGION}, env: {FR_REGION: task}}
+          workflow: {python: "steps:read_env", args: {name: FR_REGION}}
+          own: {python: "steps:read_env", args: {name: FLOWRUNNER_TASK}}
+          exact: {python: "steps:add", args: {a: 1, b: 1}, when: "env.Fr_Region == 'workflow'"}
+          upper: {python: "steps:add", args: {a: 1, b: 1}, when: "env.FR_REGION == 'workflow'"}
+          unset: {python: "steps:add", args: {a: 1, b: 1}, when: "env.FR_REGION_2 or env[0]"}
+        """
+    )
+    tasks = project.tasks(summary.run_id)
+    assert [tasks[name].output for name in ("task", "workflow", "own")] == ["task", "workflow", "own"]
+    assert [summary.tasks[name] for name in ("exact", "upper", "unset")] == ["success", "success", "skipped"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="one variable on Windows")
+def test_names_that_differ_in_case_are_two_variables_elsewhere(project: Project) -> None:
+    summary = project.run(
+        """
+        env: {Fr_Region: workflow}
+        tasks:
+          a: {python: "steps:read_env", args: {name: Fr_Region}, env: {FR_REGION: task}}
+          b: {python: "steps:add", args: {a: 1, b: 1}, when: "env.fr_region"}
+        """
+    )
+    assert project.tasks(summary.run_id)["a"].output == "workflow"
+    assert summary.tasks["b"] == Status.SKIPPED
+
+
 WITH_GATE = """
 name: gated
 tasks:

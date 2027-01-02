@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from flowrunner import cli
 from flowrunner.cli import main, parse_params
 from flowrunner.errors import FlowrunnerError
+from flowrunner.schedule import Scheduler
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 RUN_ID = re.compile(r"Run (\d{8}-\d{6}-[0-9a-f]{6}):")
@@ -165,6 +172,93 @@ def test_schedule_survives_a_broken_edit_of_the_workflow(tmp_path: Path, capsys:
     assert code == 1
     assert captured.err.count("error: run not started:") == 2
     assert "Scheduler stopped after 3 run(s), 2 failed." in captured.out
+
+
+@pytest.mark.parametrize(("options", "after", "seconds"), [
+    ([], "every: 60s", [0, 10, 70, 130]),
+    ([], "cron: '0 * * * *'", [0, 10, 1800, 5400]),
+    ([], "every: 10s", [0, 10, 20, 30]),
+    ([], "every: soon", [0, 10, 20, 30]),  # not valid: the old schedule stays
+    (["--every", "20s"], "every: 60s", [0, 20, 40, 60]),  # the command line wins
+])
+def test_an_edited_schedule_is_used_from_the_next_run_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    options: list[str], after: str, seconds: list[int],
+) -> None:
+    start = datetime(2026, 1, 1, 12, 30)
+    now = [start]
+    started: list[float] = []
+
+    def sleep(duration: float) -> None:
+        now[0] += timedelta(seconds=duration)
+
+    def scheduler(trigger: Any, job: Any, **kwargs: Any) -> Scheduler:
+        def timed_job() -> None:
+            started.append((now[0] - start).total_seconds())
+            job()
+            workflow.write_text(text.replace("every: 10s", after), encoding="utf-8")  # after the first run
+
+        return Scheduler(trigger, timed_job, clock=lambda: now[0], sleep=sleep, **kwargs)
+
+    monkeypatch.setattr(cli, "Scheduler", scheduler)
+    (tmp_path / "steps.py").write_text("def ping():\n    return 1\n", encoding="utf-8")
+    text = "schedule: {every: 10s}\ntasks:\n  a: {python: 'steps:ping'}\n"
+    workflow = tmp_path / "w.yml"
+    workflow.write_text(text, encoding="utf-8")
+
+    run_cli("schedule", workflow, *options, "--max-runs", "4", "-q", "--state-dir", tmp_path / "state")
+    printed = capsys.readouterr()
+    assert started == seconds
+    changed = seconds[2] - seconds[1] > 20
+    assert printed.out.count("The schedule in the workflow file is now") == changed
+    assert printed.err.count("error: run not started") == (3 if "soon" in after else 0)
+
+
+# What a file or a pipe gets: characters that the code page of Windows does not have.
+TEXT = "\u20b9 250 \u2713 \u65e5\u672c \u00e9"
+
+
+def run_program(*arguments: str | Path, **variables: str) -> "subprocess.CompletedProcess[bytes]":
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("PYTHONUTF8", "PYTHONIOENCODING", "FLOWRUNNER_HOME")}
+    return subprocess.run([sys.executable, "-m", "flowrunner", *map(str, arguments)], env={**env, **variables},
+                          capture_output=True, timeout=60, check=False)
+
+
+@pytest.fixture
+def stored_text(tmp_path: Path) -> tuple[Path, Path]:
+    """A workflow whose name, output, error and condition are not ASCII, and its state directory."""
+    (tmp_path / "steps.py").write_text(
+        f"def say():\n    print({TEXT!r})\n\n\ndef fail():\n    raise RuntimeError({TEXT!r})\n", encoding="utf-8")
+    workflow = tmp_path / "w.yml"
+    workflow.write_text(
+        f"name: '{TEXT}'\ndescription: '{TEXT}'\ntasks:\n  say: {{python: 'steps:say'}}\n"
+        f"  fail: {{python: 'steps:fail'}}\n  skip: {{python: 'steps:say', when: \"'{TEXT}' == ''\"}}\n",
+        encoding="utf-8")
+    return workflow, tmp_path / "state"
+
+
+def test_stored_text_is_whole_in_a_file_or_a_pipe(stored_text: tuple[Path, Path]) -> None:
+    workflow, state = stored_text
+    ran = run_program("run", workflow, "--state-dir", state)
+    assert ran.returncode == 1
+    run_id = RUN_ID.search(ran.stdout.decode("utf-8", "replace")).group(1)  # type: ignore[union-attr]
+    printed = {
+        "run": ran.stdout,
+        "run --json": run_program("run", workflow, "--json", "--state-dir", state).stderr,
+        "validate": run_program("validate", workflow).stdout,
+        "status": run_program("status", "--state-dir", state).stdout,
+        "status ID": run_program("status", run_id, "--state-dir", state).stdout,
+        "logs": run_program("logs", run_id, "--state-dir", state).stdout,
+        "schedule": run_program("schedule", workflow, "--every", "1s", "--max-runs", "1", "--state-dir", state).stdout,
+    }
+    assert [name for name, output in printed.items() if TEXT not in output.decode("utf-8", "replace")] == []
+
+
+def test_an_encoding_that_was_asked_for_is_used(stored_text: tuple[Path, Path]) -> None:
+    workflow, _ = stored_text
+    printed = run_program("validate", workflow, PYTHONIOENCODING="latin-1").stdout
+    assert b"? 250 ? ?? \xe9" in printed
 
 
 def test_unusable_state_is_reported_without_a_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
