@@ -115,6 +115,62 @@ def test_each_attempt_starts_with_an_empty_capture(project: Project) -> None:
     assert (status, output) == (Status.SUCCESS, {"attempt": 2})
 
 
+#: The first attempt fails and leaves a process behind, which writes again while the second attempt runs.
+LEAVES_A_PROCESS = """
+import os, subprocess, sys, time
+from pathlib import Path
+
+def wait_for(name):
+    deadline = time.monotonic() + 30
+    while not Path(name).exists():
+        if time.monotonic() > deadline:
+            sys.exit(f"{name} did not appear")
+        time.sleep(0.02)
+
+if sys.argv[1:] == ["left"]:
+    wait_for("go")
+    print("OLD " * 20, flush=True)
+    Path("done").touch()
+elif os.environ["FLOWRUNNER_ATTEMPT"] == "1" and not Path("second").exists():
+    print("first", flush=True)
+    subprocess.Popen([sys.executable, "step.py", "left"], start_new_session=True)
+    Path("second").touch()
+    sys.exit(1)
+else:
+    print("result", flush=True)
+    Path("go").touch()
+    wait_for("done")
+"""
+
+
+@pytest.mark.parametrize("again", ["attempt", "resume"])
+def test_a_process_left_by_an_earlier_attempt_does_not_write_into_the_capture(project: Project, again: str) -> None:
+    (project.root / "step.py").write_text(LEAVES_A_PROCESS, encoding="utf-8")
+    summary = project.run(f"""
+        tasks:
+          step:
+            shell: ["${{{{ params.py }}}}", step.py]
+            capture: text
+            retries: {1 if again == "attempt" else 0}
+            retry_delay: 0
+        """, PY)
+    if again == "resume":
+        assert summary.tasks == {"step": Status.FAILED}
+        summary = project.engine().resume(summary.run_id)
+    assert summary.ok, project.tasks(summary.run_id)["step"].error
+    assert project.tasks(summary.run_id)["step"].output == "result"
+    captured = project.state_dir / "runs" / summary.run_id / "step.stdout"
+    assert captured.read_bytes().split() == [b"result"]
+
+
+def test_only_the_last_captured_output_is_kept_as_a_file(project: Project) -> None:
+    (project.root / "step.py").write_text("print('x')\nraise SystemExit(1)\n", encoding="utf-8")
+    summary = project.run(
+        'tasks: {step: {shell: ["${{ params.py }}", step.py], capture: text, retries: 2, retry_delay: 0}}', PY)
+    names = {path.name for path in (project.state_dir / "runs" / summary.run_id).iterdir()}
+    assert names == {"events.jsonl", "run.lock", "step.log", "step.stdout"}
+
+
 def test_a_field_of_the_output_is_passed_on_and_can_be_tested_in_when(project: Project) -> None:
     (project.root / "report.py").write_text(
         "import json\nprint(json.dumps({'count': 3, 'path': 'out/items file.txt', 'tags': ['a', 'b']}))\n",

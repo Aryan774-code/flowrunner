@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.4.6 - 2027-01-02
+
+The first fix matters for security: update if a workflow starts `.cmd` or `.bat`
+files on Windows.
+
+### Fixed
+
+- **The name of a folder can no longer run as a command on Windows.** With
+  `shell: [./tool.cmd]` in a folder called `x&command&y`, `cmd.exe` ran `command`
+  and not the file. For the same reason `.cmd` and `.bat` files did not start in
+  ordinary folders such as `R&D`, `app(1)`, `a,b` or `v=1`. 0.4.4 brought this for
+  programs with a relative path; with a full path it was always so. These folders
+  now work, for helper processes too.
+- **A process that a step left behind on Windows no longer writes into the next
+  attempt.** With `capture`, its lines could become part of the output of the
+  retry, and the task was a success. In the log it wrote over the lines of the next
+  attempt, and `logs --attempt 2` said that there was no such attempt. A
+  `ready: {log: ...}` check could take its lines for those of the new helper. With
+  `capture` the same could happen on Linux and macOS, with a process in a session
+  of its own.
+- **A helper process is stopped as soon as nothing needs it.** When the last task
+  that needed it was skipped, or not run because another one had failed, the helper
+  went on until some other task ended.
+- **`flowrunner logs ... | head` ends quietly on Windows too.** It printed
+  `[Errno 22] Invalid argument` and ended with exit code 120.
+- **`'path' in env` and `env.path` agree on Windows.** In `when`, `env.Path` found a
+  variable whatever the case of its name, but `'Path' in env` did not.
+- **`prune` no longer leaves the files of a run behind for good.** When a file was
+  open in another program, or `prune` was stopped halfway, the run was gone from the
+  database and no later `prune` found its directory. The files now go first.
+- The page about surprises in YAML said that `1e3` is a number. It is text. The page
+  now names two values that do change: `12:30` is read as 750, and `010` as 8.
+
+### Changes you may notice
+
+- On Windows, a `.cmd` or `.bat` file does not start when its path has the name of a
+  variable between `%` signs in it, such as `C:\100%TEMP%\tool.cmd`. `cmd.exe` would
+  put the value of the variable there. The message says so. Rename the folder.
+- The program of a `shell:` list may have `&` and the like in it when it comes from a
+  `${{ ... }}` value. The other items are checked as before.
+- When `prune` cannot delete the files of a run, the run stays in `status`, and in
+  `prune --json` it counts as `kept` and is not in `removed`. `problems` names it as
+  before.
+- While a step with `capture` runs, its output is in `<task>.stdout.1`. It gets the
+  name `<task>.stdout` when the attempt has ended.
+- On Windows, what a process that was left behind prints after the next attempt has
+  started is not kept.
+
 ## 0.4.5 - 2027-01-02
 
 The first fix matters for security: update if a workflow passes values to a `.cmd`

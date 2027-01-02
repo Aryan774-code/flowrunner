@@ -378,7 +378,7 @@ and standard output has the problems as data:
 | `removed` | list of strings | ids of the runs that were removed, or would be |
 | `skipped` | list of strings | ids of runs that are being executed and were left alone |
 | `kept` | integer | runs that remain |
-| `problems` | list of strings | run directories that could not be deleted; the rows are gone all the same |
+| `problems` | list of strings | run directories that could not be deleted, usually because a program has a file in them open. The run is still recorded and not in `removed`, and the next `prune` tries again. In the rare case that only the empty directory is left, the run is in `removed` too |
 
 `flowrunner prune --keep 1 --dry-run --json`:
 
@@ -481,6 +481,9 @@ value is the task's `output`: in the run report, in `when` conditions, in the
 `context["outputs"]` of Python steps and in placeholders. The task fails,
 with the reason as its error, if the output is empty, is not valid JSON
 (`NaN` and `Infinity` are not), is not UTF-8 or is larger than 16 MiB.
+While the step runs, the file has a number at the end of its name
+(`<task>.stdout.1`). On Windows that file stays as long as a process the step
+left behind has it open.
 
 `capture: text` keeps standard output as a string instead: decoded as UTF-8
 (bytes that are not are replaced), line ends as `\n`, without the line break
@@ -574,6 +577,10 @@ Python step gets them through `context`) and not in the top-level `env`.
   value. Such a file also splits an argument without spaces at `,`, `;` and `=`.
   Start the real `.exe` or `python` instead: `[node, path/to/cli.js, ...]`, not
   `[tool.cmd, ...]`.
+  The folder of the file may have any name (`R&D`, `app (1)`), with one
+  exception: when its path has the name of an environment variable between two
+  `%` signs in it, `cmd.exe` would put the value there, so the task fails before
+  anything is started.
 
 ### Helper processes: `background`
 
@@ -611,11 +618,11 @@ proxy settings from the environment are not used, and nothing is sent but the
 GET.
 
 **When it is stopped.** As soon as every task that needs it, directly or
-through other tasks, has ended, in whatever state; a helper that nothing
-needs is stopped when the run ends. In every case it is stopped before
-flowrunner exits: when a task failed, when the run was interrupted with
-Ctrl+C or a signal, and when flowrunner itself runs into an error. The
-exception is flowrunner being killed outright, see
+through other tasks, has ended, in whatever state: also when the last of them
+was skipped or not run. A helper that no task needs is stopped when the run
+ends. In every case it is stopped before flowrunner exits: when a task failed,
+when the run was interrupted with Ctrl+C or a signal, and when flowrunner itself
+runs into an error. The exception is flowrunner being killed outright, see
 [above](#stopping-a-run-from-another-program).
 
 **How.** On Linux and macOS the helper runs in a process group of its own;

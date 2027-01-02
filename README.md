@@ -76,7 +76,7 @@ install the file:
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install flowrunner-0.4.5-py3-none-any.whl
+pip install flowrunner-0.4.6-py3-none-any.whl
 flowrunner --version
 ```
 

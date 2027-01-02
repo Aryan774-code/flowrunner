@@ -212,10 +212,10 @@ def run_changelog_script(*arguments: str) -> "subprocess.CompletedProcess[str]":
 def test_the_release_notes_are_the_changelog_section_of_the_version() -> None:
     result = run_changelog_script(flowrunner.__version__)
     assert result.returncode == 0, result.stderr
-    assert "A value can no longer run as a command in a batch file on Windows" in result.stdout
+    assert "The name of a folder can no longer run as a command on Windows" in result.stdout
     assert "### Fixed" in result.stdout
-    assert "## 0.4.4" not in result.stdout
-    assert "`is` and `is not` in `when` compare values" not in result.stdout
+    assert "## 0.4.5" not in result.stdout
+    assert "A value can no longer run as a command in a batch file" not in result.stdout
 
     latest = run_changelog_script("0.4.1")
     assert latest.returncode == 0

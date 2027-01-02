@@ -63,7 +63,8 @@ sandbox.
   What the author of the workflow wrote is passed on as it is. The same goes for
   any list that starts a shell itself (`[cmd, /c, ...]`, `[sh, -c, ...]`,
   `[powershell, -Command, ...]`): there a value is part of a command, and nothing
-  is refused. Before 0.4.5 a value could run as a command in a batch file. Where
+  is refused. Before 0.4.5 a value could run as a command in a batch file, and
+  before 0.4.6 so could the name of the folder it is in: `C:\x&command&y`. Where
   you can, start the real `.exe` or Python for values you do not control.
 - **Helper processes.** A `background: true` task runs whatever its command
   is, for as long as the run needs it. flowrunner starts no listener of its
