@@ -65,6 +65,18 @@ program that can be found: with a slash in it relative to the task's `cwd`,
 otherwise in the `PATH` of the task. On Windows, commands built into the shell
 (`echo`, `dir`) need the string form.
 
+**`... is a batch file: cmd.exe could run a part of the value as a command`.** On
+Windows a value from `${{ ... }}` was about to be passed to a `.cmd` or `.bat`
+program with a character in it that `cmd.exe` does not take as plain text. Nothing
+was started. Start the program behind the batch file (an `.exe`, or `node` or
+`python` with the script) and the value arrives whole.
+
+**Wrong characters after `flowrunner logs ... | ...` or `> file` on Windows.**
+flowrunner writes UTF-8 there. Windows PowerShell 5.1 reads the output of programs
+in an older code page unless you run
+`[Console]::OutputEncoding = [Text.Encoding]::UTF8` first. To get another
+encoding, set `PYTHONIOENCODING`, for example to `cp1252`.
+
 **`timed out after 30s`.** The limit is per attempt. Raise `timeout`, or
 find out what the step was doing with `flowrunner logs RUN_ID TASK`.
 

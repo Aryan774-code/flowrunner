@@ -14,7 +14,7 @@ root of the repository:
 
 ```console
 $ flowrunner --version
-flowrunner 0.4.4
+flowrunner 0.4.5
 ```
 
 ## 1. Validate a workflow

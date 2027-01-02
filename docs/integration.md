@@ -32,7 +32,7 @@ Everything else is in the [reference](reference.md).
 | `flowrunner prune ... --json` | a [prune report](#prune-report) |
 
 `logs` and `schedule` have no JSON mode. `logs` prints task output as it was
-written; `schedule` runs until it is stopped. To read what a scheduled run
+written, in UTF-8 when it goes to a file or a pipe; `schedule` runs until it is stopped. To read what a scheduled run
 did, use `status --json`.
 
 ## Exit codes
@@ -563,10 +563,17 @@ Python step gets them through `context`) and not in the top-level `env`.
   one that is not a plain reference: there are no operators and no functions.
 - `when` is decided first. A task that is skipped does not need its values.
 - Write `$${{` for a literal `${{`.
-- In an argument list a value is always exactly one argument, whatever it
-  contains. In a `shell` *string* the value becomes part of a command line
+- In an argument list a value is exactly one argument, whatever it contains,
+  unless the program is a batch file on Windows (see below). In a `shell` *string* the value becomes part of a command line
   that a shell reads, so a value with spaces or shell syntax is split or run.
   Use the list form for anything that comes from another program.
+- On Windows a `.cmd` or `.bat` program is run by `cmd.exe`, which could run a part
+  of a value as a command. An item of the list that had a placeholder fails the
+  task before anything is started when it has a line break or one of
+  `& | < > ^ % " )` in it. The message names the task and the placeholder, not the
+  value. Such a file also splits an argument without spaces at `,`, `;` and `=`.
+  Start the real `.exe` or `python` instead: `[node, path/to/cli.js, ...]`, not
+  `[tool.cmd, ...]`.
 
 ### Helper processes: `background`
 
