@@ -52,6 +52,9 @@ _HTTP_TIMEOUT = 2.0
 #: Asks the address as written: no proxy from the environment, which would not reach a loopback address.
 _HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+#: What cmd.exe does not take as plain text in an argument of a batch file.
+_BATCH_SPECIAL = re.compile(r'[\r\n&|<>^%"]')
+
 #: Why a ``shell`` string with more than one line is refused on Windows, and what to write instead.
 MULTI_LINE_SHELL = (
     "'shell' has more than one line, and cmd.exe on Windows runs only the first one. Put the commands on one line"
@@ -248,14 +251,17 @@ def command_lines(command: str) -> list[str]:
     return [line for line in re.split(r"[\r\n]+", command) if line.strip()]
 
 
-def _as_windows_needs_it(command: str | list[str], env: dict[str, str], cwd: Path) -> str | list[str]:
+def _as_windows_needs_it(
+    task: Task, command: str | list[str], env: dict[str, str], cwd: Path
+) -> str | list[str]:
     """Return ``command`` so that it means on Windows what it means elsewhere. Other systems: unchanged.
 
     cmd.exe stops reading at the first line break, even when nothing came
     before it. And Windows looks for the program of a list with the working
     directory and the ``PATH`` of flowrunner itself, not with those of the task,
     and before the ``PATH`` in the folder of the Python that runs flowrunner.
-    Raises ``ValueError`` for a string with more than one line.
+    Raises ``ValueError`` for a string with more than one line, and for a value
+    that is not safe to pass to a batch file.
     """
     if os.name != "nt":
         return command
@@ -264,7 +270,30 @@ def _as_windows_needs_it(command: str | list[str], env: dict[str, str], cwd: Pat
         if len(lines) > 1:
             raise ValueError(MULTI_LINE_SHELL)
         return lines[0] if lines else command
-    return [_find_program(command[0], env, cwd), *command[1:]]
+    command = [_find_program(command[0], env, cwd), *command[1:]]
+    _check_batch_arguments(task, command)
+    return command
+
+
+def _check_batch_arguments(task: Task, command: list[str]) -> None:
+    """Refuse values that a batch file would read as commands. Raises ``ValueError``.
+
+    Windows starts a ``.cmd`` or ``.bat`` file through cmd.exe, which reads the
+    arguments as part of a command line, and again wherever the file uses
+    ``%~1``. No quoting is safe for both, so nothing is started. Only items that
+    a value was filled into are looked at: the rest was written by the author.
+    """
+    if not command[0].rstrip(" .").lower().endswith((".cmd", ".bat")):
+        return
+    name = task.filled_in.get(0, os.path.basename(command[0]))
+    for index, as_written in task.filled_in.items():
+        # A ")" ends a block of the batch file, but it is common in paths: "C:\Program Files (x86)".
+        if _BATCH_SPECIAL.search(command[index]) or (index > 0 and ")" in command[index]):
+            raise ValueError(
+                f"task '{task.id}': the value of {as_written} in 'shell' has a line break or one of"
+                f" & | < > ^ % \" ), and {name} is a batch file: cmd.exe could run a"
+                " part of the value as a command. Start the real .exe or python instead"
+            )
 
 
 def _find_program(program: str, env: dict[str, str], cwd: Path) -> str:
@@ -342,7 +371,7 @@ def run_attempt(
             if stdout_path is not None:
                 stdout_file = stdout_path.open("wb")  # emptied for every attempt
             process = subprocess.Popen(
-                _as_windows_needs_it(command, env, cwd),
+                _as_windows_needs_it(task, command, env, cwd),
                 shell=use_shell,
                 cwd=cwd,
                 env=env,
@@ -351,7 +380,7 @@ def run_attempt(
                 stderr=subprocess.STDOUT if stdout_file is None else log_file,
                 **popen_kwargs,
             )
-        except (OSError, ValueError) as exc:  # ValueError: a null byte, or several lines on Windows
+        except (OSError, ValueError) as exc:  # ValueError: see _as_windows_needs_it; also a null byte
             payload_path.unlink(missing_ok=True)
             return AttemptResult(ok=False, error=f"could not start process: {exc}", duration=time.monotonic() - started)
         finally:
@@ -538,7 +567,7 @@ def start_helper(
         started = time.monotonic()  # the time to become ready counts from here
         try:
             process = subprocess.Popen(
-                _as_windows_needs_it(command, env, cwd),
+                _as_windows_needs_it(task, command, env, cwd),
                 shell=isinstance(command, str),
                 cwd=cwd,
                 env=env,

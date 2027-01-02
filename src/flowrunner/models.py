@@ -206,6 +206,8 @@ class Task:
     background: bool = False
     ready: Ready | None = None
     ok_exit_codes: tuple[int, ...] = (0,)
+    #: Set when the values are filled in: the items of a ``shell`` list that had a placeholder, as written.
+    filled_in: dict[int, str] = field(default_factory=dict)
 
     @property
     def kind(self) -> str:
