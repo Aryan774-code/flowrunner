@@ -181,7 +181,8 @@ commands on one line with `&&` between them (`shell: >` folds lines into one),
 make them separate tasks, or write one command as a list. Blank lines do not
 count. When a placeholder brings in the line break, the attempt fails and nothing
 is started. The same happens when a placeholder in a `shell` list gives a `.cmd` or
-`.bat` program a [value it could run](integration.md#passing-values-on---).
+`.bat` program a [value it could run](integration.md#passing-values-on---), and when
+the path of such a program has the name of a variable between `%` signs in it.
 
 The first item of a `shell` list is the program. With a slash in it
 (`.venv/Scripts/python.exe`) it is relative to the task's `cwd`; a bare name
@@ -433,7 +434,7 @@ catch-up for runs missed while the scheduler was not running.
   flowrunner.db                 SQLite: runs and task states
   runs/<run-id>/events.jsonl    structured event log
   runs/<run-id>/<task>.log      stdout and stderr of every attempt
-  runs/<run-id>/<task>.stdout   with `capture`: stdout of the last attempt
+  runs/<run-id>/<task>.stdout   with `capture`: stdout of the last attempt that ended
   runs/<run-id>/run.lock        empty; locked while the run is being executed
 ```
 
@@ -453,6 +454,10 @@ A task whose id is a device name on Windows (`nul`, `con`, `prn`, `aux`,
 Attempts after a resume are counted from 1 again and marked `(resume 1)`.
 `logs --attempt N` prints only that attempt from the last time the task ran,
 which is how `status` counts them.
+
+On Windows a process that a step leaves behind keeps running. What it prints
+goes to the log of its own attempt until the next attempt starts, and is lost
+after that.
 
 ### Events
 
@@ -478,4 +483,8 @@ should skip lines that are not valid JSON.
 `prune --keep 20` deletes all but the 20 newest runs, `prune --older-than 30d`
 those created more than 30 days ago. It removes the rows from the database
 and the directory `runs/<run-id>/`. A run that is being executed is skipped
-and named. `--dry-run` only lists.
+and named. `--dry-run` only lists. The files go first: when one of them cannot
+be deleted, or `prune` is stopped halfway, the run stays in the database and the
+next `prune` tries again. A directory in `runs/` that has files in it but no run
+in the database is left alone, because it may not be flowrunner's. Versions up
+to 0.4.5 could leave one behind; delete it by hand.

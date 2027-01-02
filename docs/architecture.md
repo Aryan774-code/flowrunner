@@ -68,7 +68,7 @@ workflow.yml
 | Run lock | `flock` | `flock` | `msvcrt.locking` |
 | Each attempt in its own process group | yes | yes | no |
 | Stop: SIGTERM, `grace_period`, SIGKILL | yes | yes | no: `taskkill /F /T` at once |
-| Background processes stopped after an attempt | yes | yes | no |
+| Background processes stopped after an attempt | yes | yes | no; the next attempt gets a new log file with a copy of the old one |
 | Helper processes stopped when the run ends | SIGTERM, `grace_period`, SIGKILL | the same | `taskkill /F /T` at once |
 | Signals to flowrunner handled like Ctrl+C | SIGTERM, SIGHUP | SIGTERM, SIGHUP | Ctrl+Break |
 | `shell:` string runs through | `/bin/sh` | `/bin/sh` | `cmd.exe`, one line only |

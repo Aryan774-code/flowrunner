@@ -45,7 +45,10 @@ digit, and no two that differ only in case.
 `*`, `{` or `[`, or contains `: `. Put the whole value in quotes.
 
 **A value is not what you wrote.** YAML reads `yes`, `no`, `on` and `off` as
-booleans and `1e3` as a number. Quote strings that look like something else.
+booleans. Two more surprises: `12:30` is the number 750 (12 times 60 plus 30), and
+`010` is 8, because a leading zero means base 8. Quote strings that look like
+something else: `"12:30"`. The other way round, `1e3` is text and not a number,
+so `timeout: 1e3` is refused; write `1000`.
 
 ## Running
 
@@ -70,6 +73,11 @@ Windows a value from `${{ ... }}` was about to be passed to a `.cmd` or `.bat`
 program with a character in it that `cmd.exe` does not take as plain text. Nothing
 was started. Start the program behind the batch file (an `.exe`, or `node` or
 `python` with the script) and the value arrives whole.
+
+**`the path of the batch file in 'shell' has %NAME% in it`.** A folder on the way
+to the `.cmd` or `.bat` file has the name of an environment variable between two
+`%` signs. `cmd.exe` would put the value of the variable there and start another
+file, or none. Nothing was started. Rename the folder.
 
 **Wrong characters after `flowrunner logs ... | ...` or `> file` on Windows.**
 flowrunner writes UTF-8 there. Windows PowerShell 5.1 reads the output of programs
