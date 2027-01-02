@@ -50,7 +50,21 @@ sandbox.
   build workflow files from untrusted input. The same holds for `${{ ... }}`
   placeholders: in a `shell:` string the value of a parameter or of another
   program's output becomes part of the command line. In the list form it is
-  always one argument.
+  one argument, and no shell reads it, with one exception: batch files.
+- **Batch files on Windows.** Windows starts a `.cmd` or `.bat` file through
+  `cmd.exe`, also from the list form, and the file reads its arguments as part of
+  its own commands. An argument with a `${{ ... }}` value in it is therefore
+  refused, before anything is started, when it has a line break or one of
+  `& | < > ^ % " )`. That is a short list for the usual ways a value becomes a
+  command, not a promise about every batch file: one that uses delayed expansion
+  (`!NAME!`) or passes its arguments on to another shell needs care of its own.
+  A value without a space that holds `;`, `,` or `=` is not refused, but the batch file
+  gets it as several arguments.
+  What the author of the workflow wrote is passed on as it is. The same goes for
+  any list that starts a shell itself (`[cmd, /c, ...]`, `[sh, -c, ...]`,
+  `[powershell, -Command, ...]`): there a value is part of a command, and nothing
+  is refused. Before 0.4.5 a value could run as a command in a batch file. Where
+  you can, start the real `.exe` or Python for values you do not control.
 - **Helper processes.** A `background: true` task runs whatever its command
   is, for as long as the run needs it. flowrunner starts no listener of its
   own; what address a helper listens on is up to the helper. The bundled
