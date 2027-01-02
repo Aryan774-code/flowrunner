@@ -70,7 +70,12 @@ that run other programs see [integration](integration.md).
 | `PYTHONUNBUFFERED` | set for tasks | `1`, so output reaches the log as it is printed |
 
 A task's environment is the environment flowrunner was started in, then the
-workflow's `env`, then the task's `env`, then the variables above.
+workflow's `env`, then the task's `env`, then the variables above. Later ones
+win. On Windows `Path` and `PATH` are the same variable, also in `when`.
+
+On Windows, output that goes to a file or a pipe is UTF-8, unless
+`PYTHONIOENCODING` names another encoding. Elsewhere it has the encoding of the
+locale, which is nearly always UTF-8.
 
 ## Workflow file
 
@@ -175,7 +180,8 @@ first line of several. `validate` and `run` refuse more than one there. Put the
 commands on one line with `&&` between them (`shell: >` folds lines into one),
 make them separate tasks, or write one command as a list. Blank lines do not
 count. When a placeholder brings in the line break, the attempt fails and nothing
-is started.
+is started. The same happens when a placeholder in a `shell` list gives a `.cmd` or
+`.bat` program a [value it could run](integration.md#passing-values-on---).
 
 The first item of a `shell` list is the program. With a slash in it
 (`.venv/Scripts/python.exe`) it is relative to the task's `cwd`; a bare name
@@ -411,8 +417,11 @@ exist runs shifted by the change (02:30 becomes 03:30). When they go back, an
 expression that names hours runs once, and one that covers every hour, such as
 `*/15 * * * *`, also runs during the repeated hour.
 
-The workflow file is read again before every run. If it is invalid at that
-moment, or the run cannot be started or ends in an unexpected error (a full
+The workflow file is read again before every run. A changed `schedule:` block is
+used from that run on: the run that was already planned still starts at its old
+time, and a line says what the new schedule is. `--every` and `--cron` win over
+the block, and when the block is removed the old schedule stays. If the file is
+invalid at that moment, or the run cannot be started or ends in an unexpected error (a full
 disk, a locked database), the error is printed, the run counts as failed and
 the scheduler goes on with the next one. Runs never overlap. There is no
 catch-up for runs missed while the scheduler was not running.

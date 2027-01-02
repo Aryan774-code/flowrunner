@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.4.5 - 2027-01-02
+
+The first fix matters for security: update if a workflow passes values to a `.cmd`
+or `.bat` file on Windows.
+
+### Fixed
+
+- **A value can no longer run as a command in a batch file on Windows.** With
+  `shell: [./tool.cmd, "${{ tasks.fetch.output }}"]`, an output such as
+  `hello&del notes.txt` ran the second part, and the arguments after it were lost.
+  The pages said that a value in a list is always one argument. That was not true
+  for `.cmd` and `.bat` files, which Windows starts through `cmd.exe`. Such a value
+  now fails the task before anything is started, for helper processes too. Both
+  pages are corrected.
+- **`logs`, `status`, `run` and the other commands keep every character when their
+  output goes to a file or a pipe on Windows.** `₹ 250 ✓ 日本` became `? 250 ? ??`.
+  The stored logs were always right.
+- **The `env` of a task wins over the workflow's on Windows also when the names
+  differ in case.** With `Region` in the workflow and `REGION` in the task, the task
+  could get the value of the workflow.
+- **`schedule` uses a changed `schedule:` block.** It read the file again before
+  every run but kept the times it had started with. It now takes the new ones and
+  prints a line that says so. An invalid file still keeps the old schedule.
+
+### Changes you may notice
+
+- On Windows, an item of a `shell:` list that has a `${{ ... }}` value in it and goes
+  to a `.cmd` or `.bat` file must not have a line break or one of `& | < > ^ % " )`.
+  The attempt fails with `could not start process`, and the message names the task
+  and the placeholder. Some harmless values are refused too, such as `Q&A`,
+  `Report (final)` or a web address with `&`. Start the real `.exe` or `python`
+  instead. Arguments without a placeholder are passed as before.
+- On Windows, output that goes to a file or a pipe is UTF-8 and no longer in the code
+  page of the system. A program that reads it has to expect UTF-8. Windows
+  PowerShell 5.1 needs `[Console]::OutputEncoding = [Text.Encoding]::UTF8` for that.
+  `PYTHONIOENCODING=cp1252` gives the old encoding back. Output on a console is as
+  before, and so is `--json`, which is plain ASCII.
+- On Windows, `env.Path` and `env.PATH` read the same variable in `when`.
+- A running `schedule` follows edits of the `schedule:` block, from the run after the
+  next one on. `--every` and `--cron` still win over the block.
+
 ## 0.4.4 - 2027-01-01
 
 Most of these fixes are for Windows.

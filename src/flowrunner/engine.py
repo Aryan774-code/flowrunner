@@ -52,7 +52,7 @@ from flowrunner.models import (
     param_name_problems,
 )
 from flowrunner.store import Store, utc_now
-from flowrunner.templates import TemplateError, render
+from flowrunner.templates import TemplateError, has_placeholder, render
 
 DEFAULT_MAX_PARALLEL = 4
 
@@ -126,9 +126,11 @@ def fill_in(task: Task, namespace: dict[str, Any]) -> Task:
     Raises :class:`TemplateError` when a placeholder has no value.
     """
     shell = task.shell
+    filled_in: dict[int, str] = {}
     if isinstance(shell, str):
         shell = render(shell, namespace)
     elif shell is not None:
+        filled_in = {index: part for index, part in enumerate(shell) if has_placeholder(part)}
         shell = tuple(render(part, namespace) for part in shell)
     ready = task.ready
     if ready is not None:
@@ -153,7 +155,26 @@ def fill_in(task: Task, namespace: dict[str, Any]) -> Task:
         cwd=render(task.cwd, namespace) if task.cwd is not None else None,
         produces=tuple(render(path, namespace) for path in task.produces),
         ready=ready,
+        filled_in=filled_in,
     )
+
+
+def _update_env(env: dict[str, str], values: dict[str, str]) -> None:
+    """Set ``values`` in ``env``. On Windows `Path` and `PATH` are one variable, and the last one set counts."""
+    if os.name == "nt":
+        new = {name.upper() for name in values}
+        for name in [name for name in env if name.upper() in new and name not in values]:
+            del env[name]
+    env.update(values)
+
+
+class _WindowsEnv(dict[str, str]):
+    """What ``env`` in a condition reads on Windows, where the case of a name makes no difference."""
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self or not isinstance(key, str):
+            return super().get(key, default)
+        return next((value for name, value in self.items() if name.upper() == key.upper()), default)
 
 
 class _Helpers:
@@ -454,7 +475,7 @@ class Engine:
                 env = self._task_env(workflow, task, run_id, params)
                 namespace = {
                     "params": params,
-                    "env": env,
+                    "env": _WindowsEnv(env) if os.name == "nt" else env,
                     "tasks": {
                         other: {"status": status[other], "output": outputs.get(other), "attempts": attempts[other]}
                         # `tasks[params.x]` is not checked by the loader. Like `outputs`
@@ -673,13 +694,15 @@ class Engine:
     def _task_env(self, workflow: Workflow, task: Task, run_id: str, params: dict[str, Any]) -> dict[str, str]:
         """Build the environment for a task: process env < workflow env < task env."""
         env = dict(os.environ)
-        env.update(workflow.env)
-        env.update(task.env)
-        env.update(_param_env(params))
-        env["FLOWRUNNER_RUN_ID"] = run_id
-        env["FLOWRUNNER_WORKFLOW"] = workflow.name
-        env["FLOWRUNNER_TASK"] = task.id
-        env["PYTHONUNBUFFERED"] = "1"
+        _update_env(env, workflow.env)
+        _update_env(env, task.env)
+        _update_env(env, _param_env(params))
+        _update_env(env, {
+            "FLOWRUNNER_RUN_ID": run_id,
+            "FLOWRUNNER_WORKFLOW": workflow.name,
+            "FLOWRUNNER_TASK": task.id,
+            "PYTHONUNBUFFERED": "1",
+        })
         return env
 
     def _run_task(

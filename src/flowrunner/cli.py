@@ -336,7 +336,8 @@ def cmd_logs(args: argparse.Namespace) -> int:
 def cmd_schedule(args: argparse.Namespace) -> int:
     """Run a workflow repeatedly on an interval or cron schedule (foreground)."""
     workflow = load_workflow(args.workflow)
-    if args.every is not None or args.cron is not None:
+    from_file = args.every is None and args.cron is None
+    if not from_file:
         trigger = make_trigger(every=args.every, cron=args.cron)
     elif workflow.schedule:
         trigger = make_trigger(every=workflow.schedule.get("every"), cron=workflow.schedule.get("cron"))
@@ -361,6 +362,11 @@ def cmd_schedule(args: argparse.Namespace) -> int:
                 print(f"error: run not started: {exc}", file=sys.stderr, flush=True)
                 failures += 1
                 return
+            if from_file and current.schedule:
+                edited = make_trigger(every=current.schedule.get("every"), cron=current.schedule.get("cron"))
+                if edited != scheduler.trigger:
+                    scheduler.trigger = edited
+                    print(f"The schedule in the workflow file is now {edited.describe()}.", flush=True)
             # One bad tick (a full disk, a locked database, a bug) must not end a
             # scheduler that is meant to run for months. Ctrl+C is not an Exception.
             try:
@@ -380,7 +386,8 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"Next run at {next_time:%Y-%m-%d %H:%M:%S}", flush=True)
 
         print(f"Scheduling {workflow.name} ({trigger.describe()}); press Ctrl+C to stop.", flush=True)
-        total = Scheduler(trigger, job, max_runs=args.max_runs, on_wait=announce).run()
+        scheduler = Scheduler(trigger, job, max_runs=args.max_runs, on_wait=announce)
+        total = scheduler.run()
     print(f"Scheduler stopped after {total} run(s), {failures} failed.")
     return EXIT_OK if failures == 0 else EXIT_RUN_FAILED
 
@@ -565,11 +572,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _prepare_output() -> None:
+    """Make sure that any task output can be printed.
+
+    A console shows what it can. On Windows a file or a pipe gets the code page
+    of the system by default, which lacks most characters, so it gets UTF-8
+    unless ``PYTHONIOENCODING`` asks for something else.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        if os.name == "nt" and not stream.isatty() and not os.environ.get("PYTHONIOENCODING"):
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="replace")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``flowrunner`` console script. Returns the exit code."""
+    _prepare_output()
     args = build_parser().parse_args(argv)
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(errors="replace")  # task output may not fit the console's encoding
     try:
         if args.handler in (cmd_run, cmd_resume, cmd_schedule):
             with _terminate_like_ctrl_c():

@@ -632,6 +632,23 @@ def test_a_helper_command_with_several_lines_is_not_started_on_windows(project: 
     assert not (project.root / "one.txt").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only Windows starts batch files through cmd.exe")
+def test_a_helper_batch_file_gets_no_value_it_would_run(project: Project) -> None:
+    (project.root / "serve.cmd").write_bytes(b"@echo off\r\necho up %~1\r\nping -n 30 127.0.0.1 > nul\r\n")
+    summary = project.run(
+        """
+        tasks:
+          server:
+            shell: [./serve.cmd, "${{ params.name }}"]
+            background: true
+            ready: {log: up, timeout: 20}
+          use: {python: "steps:add", args: {a: 1, b: 1}, needs: server}
+        """, {"name": "x&echo.x>PWNED.txt"})
+    server = project.tasks(summary.run_id)["server"]
+    assert server.status == Status.FAILED and "serve.cmd is a batch file" in server.error
+    assert "PWNED" not in server.error and not (project.root / "PWNED.txt").exists()
+
+
 # -- resume ----------------------------------------------------------------------------
 
 
