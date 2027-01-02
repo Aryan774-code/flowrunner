@@ -171,10 +171,20 @@ def _update_env(env: dict[str, str], values: dict[str, str]) -> None:
 class _WindowsEnv(dict[str, str]):
     """What ``env`` in a condition reads on Windows, where the case of a name makes no difference."""
 
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(key) or self._same_name(key) is not None
+
     def get(self, key: Any, default: Any = None) -> Any:
-        if key in self or not isinstance(key, str):
+        if super().__contains__(key):
             return super().get(key, default)
-        return next((value for name, value in self.items() if name.upper() == key.upper()), default)
+        name = self._same_name(key)
+        return default if name is None else super().get(name, default)
+
+    def _same_name(self, key: object) -> str | None:
+        """Return the name that differs from ``key`` only in case, if there is one."""
+        if not isinstance(key, str):
+            return None
+        return next((name for name in self if name.upper() == key.upper()), None)
 
 
 class _Helpers:
@@ -362,6 +372,8 @@ class Engine:
                 while True:
                     self._schedule(workflow, run_id, params, order, upstream, status, attempts, outputs, futures, pool,
                                    log, cancel, run_dir, resume, revivable, helpers, kept_results)
+                    # After scheduling, which also ends tasks: skipped, blocked, or failed without a start.
+                    self._stop_unneeded_helpers(helpers, order, upstream, status, revivable, log)
                     if not futures:
                         break
                     # A timed wait keeps Ctrl+C responsive on Windows, where an untimed
@@ -370,8 +382,6 @@ class Engine:
                     for future in done:
                         task_id = futures.pop(future)
                         self._record(run_id, task_id, future.result(), status, outputs, log)
-                    if done:
-                        self._stop_unneeded_helpers(helpers, order, upstream, status, revivable, log)
             except KeyboardInterrupt:
                 interrupted = True
                 # Withdraw tasks still queued for a worker first: they stay pending.
@@ -644,6 +654,8 @@ class Engine:
         """
         unneeded = []
         for task_id in helpers.ids():
+            if status[task_id] not in Status.FINISHED:
+                continue  # just started: its own result is not recorded yet
             below = [other for other in order if task_id in upstream[other]]
             if below and all(status[other] in Status.FINISHED and revivable.isdisjoint(upstream[other])
                              for other in below):

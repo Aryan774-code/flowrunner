@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
 import sys
 import threading
+import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -34,6 +37,9 @@ EXIT_OK = 0
 EXIT_RUN_FAILED = 1
 EXIT_USAGE = 2
 EXIT_INTERRUPTED = 130
+
+#: What ``engine.new_run_id`` returns.
+_RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 
 
 def _state_dir(args: argparse.Namespace) -> Path:
@@ -98,6 +104,24 @@ def _discard_stdout() -> None:
     devnull = os.open(os.devnull, os.O_WRONLY)
     os.dup2(devnull, sys.stdout.fileno())
     os.close(devnull)
+
+
+def _reader_is_gone(exc: OSError) -> bool:
+    """Return whether ``exc`` says that nobody reads standard output any more.
+
+    Windows reports a closed pipe as "Invalid argument", which can mean anything
+    else too. What could not be written then is still waiting to be written, so
+    another attempt fails as well.
+    """
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if os.name != "nt" or exc.errno != errno.EINVAL or exc.filename is not None:
+        return False
+    try:
+        sys.stdout.flush()
+    except OSError:
+        return True
+    return False
 
 
 @contextmanager
@@ -399,6 +423,42 @@ def _removable_run_dir(state_dir: Path, run_id: str) -> Path | None:
     return state_dir / "runs" / run_id
 
 
+def _remove_run_files(run_dir: Path) -> None:
+    """Delete what is in the directory of a run, except for the lock file, which the caller holds."""
+    if run_dir.resolve() != run_dir.parent.resolve() / run_dir.name:
+        run_dir.unlink()  # a link: remove it, never what it points to
+        return
+    for path in list(run_dir.iterdir()):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif path.name != "run.lock":
+            path.unlink()
+
+
+def _remove_empty_run_dirs(state_dir: Path, store: Store) -> None:
+    """Delete the directories of runs that are gone from the database, if nothing but a lock file is left in them.
+
+    That is what a prune leaves behind when it is killed after it deleted the
+    row of a run. Anything else without a row may be a run that starts at this
+    moment, or belong to somebody, so it stays.
+    """
+    an_hour_ago = time.time() - 3600
+    known = {run.id for run in store.list_runs(limit=None)}
+    for run_dir in (state_dir / "runs").glob("*"):
+        if run_dir.name in known or not _RUN_ID.fullmatch(run_dir.name):
+            continue
+        lock_path = run_dir / "run.lock"
+        try:
+            if run_dir.stat().st_mtime > an_hour_ago or any(path != lock_path for path in run_dir.iterdir()):
+                continue
+            if is_locked(lock_path):
+                continue
+            lock_path.unlink(missing_ok=True)
+            run_dir.rmdir()
+        except OSError:
+            pass  # the next prune tries again
+
+
 def cmd_prune(args: argparse.Namespace) -> int:
     """Delete old runs: their rows in the database and their log directories."""
     state_dir = _state_dir(args)
@@ -428,8 +488,10 @@ def cmd_prune(args: argparse.Namespace) -> int:
             if args.dry_run:
                 (skipped if lock_path is not None and is_locked(lock_path) else removed).append(run.id)
                 continue
-            # Hold the run lock while the rows go, so that a run that is being
-            # executed, or resumed at this moment, is never pulled away.
+            # Hold the run lock until the rows are gone, so that a run that is being
+            # executed, or resumed at this moment, is never pulled away. The files go
+            # first: if this is interrupted or one of them cannot be deleted, the run
+            # is still recorded, and the next prune finds it.
             lock = RunLock(lock_path, run.id) if lock_path is not None and lock_path.exists() else None
             try:
                 if lock is not None:
@@ -438,20 +500,23 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 skipped.append(run.id)
                 continue
             try:
+                if run_dir is not None and os.path.lexists(run_dir):
+                    _remove_run_files(run_dir)
                 store.delete_run(run.id)
+            except OSError as exc:
+                problems.append(f"{run_dir}: {exc.strerror or exc}")
+                continue
             finally:
                 if lock is not None:
                     lock.release()  # Windows cannot delete a file that is open
             removed.append(run.id)
-            if run_dir is None:
-                continue
             try:
-                if run_dir.is_symlink():
-                    run_dir.unlink()  # remove the link, never what it points to
-                elif run_dir.exists():
+                if run_dir is not None and run_dir.exists():
                     shutil.rmtree(run_dir)
             except OSError as exc:
                 problems.append(f"{run_dir}: {exc.strerror or exc}")
+        if not args.dry_run:
+            _remove_empty_run_dirs(state_dir, store)
 
     verb = "Would remove" if args.dry_run else "Removed"
     if args.json:
@@ -605,10 +670,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except sqlite3.Error as exc:
         print(f"error: state database {_state_dir(args) / 'flowrunner.db'}: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    except BrokenPipeError:  # e.g. `flowrunner logs ... | head`
-        _discard_stdout()
-        return EXIT_RUN_FAILED
     except OSError as exc:
+        if _reader_is_gone(exc):  # e.g. `flowrunner logs ... | head`
+            _discard_stdout()
+            return EXIT_RUN_FAILED
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     except KeyboardInterrupt:
